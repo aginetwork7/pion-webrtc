@@ -17,6 +17,7 @@ import (
 
 	"github.com/pion/datachannel"
 	"github.com/pion/logging"
+	"github.com/pion/sctp"
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
 )
 
@@ -62,6 +63,10 @@ type DataChannel struct {
 
 	sctpTransport *SCTPTransport
 	dataChannel   *datachannel.DataChannel
+
+	// sendPriority is how the association schedules the channel's
+	// messages (SetSendPriority); nil: not set.
+	sendPriority *sendPriority
 
 	// A reference to the associated api object used by this datachannel
 	api *API
@@ -332,7 +337,9 @@ func (d *DataChannel) handleOpen(dc *datachannel.DataChannel, isRemote, isAlread
 	d.dataChannel = dc
 	bufferedAmountLowThreshold := d.bufferedAmountLowThreshold
 	onBufferedAmountLow := d.onBufferedAmountLow
+	transport, prio := d.sctpTransport, d.sendPriority
 	d.mu.Unlock()
+	prio.apply(transport, dc)
 	d.setReadyState(DataChannelStateOpen)
 
 	// Fire the OnOpen handler immediately not using pion/datachannel
@@ -719,4 +726,51 @@ func (d *DataChannel) collectStats(collector *statsReportCollector) {
 
 func (d *DataChannel) setReadyState(r DataChannelState) {
 	d.readyState.Store(r)
+}
+
+// streamPrioritySetter is the SCTP association of the aginetwork7 fork of
+// pion/sctp, which can send its streams by priority.
+type streamPrioritySetter interface {
+	SetStreamPriority(streamIdentifier uint16, level uint8, weight uint16)
+}
+
+// SendPrioritySupported tells whether the pion/sctp built in can send
+// DataChannels by priority (SetSendPriority): the aginetwork7 fork can,
+// with a replace of github.com/pion/sctp in the main module's go.mod.
+func SendPrioritySupported() bool {
+	_, ok := any((*sctp.Association)(nil)).(streamPrioritySetter)
+	return ok
+}
+
+type sendPriority struct {
+	level  uint8
+	weight uint16
+}
+
+func (p *sendPriority) apply(t *SCTPTransport, dc *datachannel.DataChannel) {
+	if p == nil || dc == nil {
+		return
+	}
+	association := t.association()
+	if association == nil {
+		return
+	}
+	if a, ok := any(association).(streamPrioritySetter); ok {
+		a.SetStreamPriority(dc.StreamIdentifier(), p.level, p.weight)
+	}
+}
+
+// SetSendPriority sets how the SCTP association sends this channel's
+// messages against the other channels' (the aginetwork7 fork of
+// pion/sctp, Association.SetStreamPriority): a lower level goes first;
+// channels of one level share by weight. Set before the channel is open,
+// it is applied as it opens. Without the fork (SendPrioritySupported) it
+// does nothing and the channels share one queue in the order written.
+func (d *DataChannel) SetSendPriority(level uint8, weight uint16) {
+	d.mu.Lock()
+	p := &sendPriority{level: level, weight: weight}
+	d.sendPriority = p
+	transport, dc := d.sctpTransport, d.dataChannel
+	d.mu.Unlock()
+	p.apply(transport, dc)
 }
