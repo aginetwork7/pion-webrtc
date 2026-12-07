@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -15,12 +14,12 @@ import (
 	"time"
 
 	"github.com/pion/interceptor"
-	"github.com/pion/transport/v3/test"
+	"github.com/pion/transport/v5/test"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/stretchr/testify/assert"
 )
 
-func Test_RTPSender_ReplaceTrack(t *testing.T) {
+func Test_RTPSender_ReplaceTrack(t *testing.T) { //nolint:cyclop
 	lim := test.TimeOut(time.Second * 10)
 	defer lim.Stop()
 
@@ -53,6 +52,7 @@ func Test_RTPSender_ReplaceTrack(t *testing.T) {
 			pkt, _, err := track.ReadRTP()
 			if err != nil {
 				assert.True(t, errors.Is(err, io.EOF))
+
 				return
 			}
 
@@ -64,7 +64,7 @@ func Test_RTPSender_ReplaceTrack(t *testing.T) {
 				assert.Equal(t, track.Codec().MimeType, MimeTypeH264)
 				seenPacketBCancel()
 			default:
-				t.Fatalf("Unexpected RTP Data % 02x", pkt.Payload[len(pkt.Payload)-1])
+				assert.Failf(t, "Unexpected RTP", "Data % 02x", pkt.Payload[len(pkt.Payload)-1])
 			}
 		}
 	})
@@ -170,7 +170,7 @@ func Test_RTPSender_SetReadDeadline(t *testing.T) {
 
 	assert.NoError(t, signalPair(sender, receiver))
 
-	peerConnectionsConnected.Wait()
+	<-peerConnectionsConnected
 
 	assert.NoError(t, rtpSender.SetReadDeadline(time.Now().Add(1*time.Second)))
 	_, _, err = rtpSender.ReadRTCP()
@@ -241,10 +241,7 @@ func Test_RTPSender_ReplaceTrack_InvalidCodecChange(t *testing.T) {
 	rtpSender, err := sender.AddTrack(trackA)
 	assert.NoError(t, err)
 
-	err = rtpSender.rtpTransceiver.SetCodecPreferences([]RTPCodecParameters{{
-		RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8},
-		PayloadType:        96,
-	}})
+	err = rtpSender.rtpTransceiver.SetCodecPreferences([]RTPCodecParameters{{RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8}, PayloadType: 96}})
 	assert.NoError(t, err)
 
 	assert.NoError(t, signalPair(sender, receiver))
@@ -420,17 +417,11 @@ func Test_RTPSender_FEC_Support(t *testing.T) {
 	})
 
 	t.Run("FEC can be enabled", func(t *testing.T) {
-		m := MediaEngine{}
-		assert.NoError(t, m.RegisterCodec(RTPCodecParameters{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeVP8, 90000, 0, "", nil},
-			PayloadType:        94,
-		}, RTPCodecTypeVideo))
-		assert.NoError(t, m.RegisterCodec(RTPCodecParameters{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeFlexFEC, 90000, 0, "", nil},
-			PayloadType:        95,
-		}, RTPCodecTypeVideo))
+		mediaEngine := MediaEngine{}
+		assert.NoError(t, mediaEngine.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeTypeVP8, 90000, 0, "", nil}, PayloadType: 94}, RTPCodecTypeVideo))
+		assert.NoError(t, mediaEngine.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeTypeFlexFEC, 90000, 0, "", nil}, PayloadType: 95}, RTPCodecTypeVideo))
 
-		api := NewAPI(WithMediaEngine(&m))
+		api := NewAPI(WithMediaEngine(&mediaEngine))
 
 		track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 		assert.NoError(t, err)
@@ -463,12 +454,9 @@ func Test_RTPSender_RTX_Support(t *testing.T) {
 	})
 
 	t.Run("RTX can be disabled", func(t *testing.T) {
-		m := MediaEngine{}
-		assert.NoError(t, m.RegisterCodec(RTPCodecParameters{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeVP8, 90000, 0, "", nil},
-			PayloadType:        94,
-		}, RTPCodecTypeVideo))
-		api := NewAPI(WithMediaEngine(&m))
+		mediaEngine := MediaEngine{}
+		assert.NoError(t, mediaEngine.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeTypeVP8, 90000, 0, "", nil}, PayloadType: 94}, RTPCodecTypeVideo))
+		api := NewAPI(WithMediaEngine(&mediaEngine))
 
 		track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 		assert.NoError(t, err)
@@ -485,6 +473,20 @@ func Test_RTPSender_RTX_Support(t *testing.T) {
 	})
 }
 
+type TrackLocalCheckRTCPReaderOnBind struct {
+	*TrackLocalStaticSample
+	t          *testing.T
+	bindCalled chan struct{}
+}
+
+func (s *TrackLocalCheckRTCPReaderOnBind) Bind(ctx TrackLocalContext) (RTPCodecParameters, error) {
+	assert.NotNil(s.t, ctx.RTCPReader())
+	p, err := s.TrackLocalStaticSample.Bind(ctx)
+	close(s.bindCalled)
+
+	return p, err
+}
+
 func Test_RTPSender_RTCPReader_Bind_Not_Nil(t *testing.T) {
 	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 	assert.NoError(t, err)
@@ -493,11 +495,7 @@ func Test_RTPSender_RTCPReader_Bind_Not_Nil(t *testing.T) {
 	assert.NoError(t, err)
 
 	bindCalled := make(chan struct{})
-	rtpSender, err := peerConnection.AddTrack(&TrackLocalCheckRTCPReaderOnBind{
-		t:                      t,
-		TrackLocalStaticSample: track,
-		bindCalled:             bindCalled,
-	})
+	rtpSender, err := peerConnection.AddTrack(&TrackLocalCheckRTCPReaderOnBind{t: t, TrackLocalStaticSample: track, bindCalled: bindCalled})
 	assert.NoError(t, err)
 
 	parameter := rtpSender.GetParameters()
@@ -509,15 +507,19 @@ func Test_RTPSender_RTCPReader_Bind_Not_Nil(t *testing.T) {
 	assert.NoError(t, peerConnection.Close())
 }
 
-type TrackLocalCheckRTCPReaderOnBind struct {
-	*TrackLocalStaticSample
-	t          *testing.T
-	bindCalled chan struct{}
-}
+func Test_RTPSender_SetReadDeadline_Crash(t *testing.T) {
+	stackA, stackB, err := newORTCPair()
+	assert.NoError(t, err)
 
-func (s *TrackLocalCheckRTCPReaderOnBind) Bind(ctx TrackLocalContext) (RTPCodecParameters, error) {
-	assert.NotNil(s.t, ctx.RTCPReader())
-	p, err := s.TrackLocalStaticSample.Bind(ctx)
-	close(s.bindCalled)
-	return p, err
+	assert.NoError(t, signalORTCPair(stackA, stackB))
+
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	assert.NoError(t, err)
+
+	rtpSender, err := stackA.api.NewRTPSender(track, stackA.dtls)
+	assert.NoError(t, err)
+
+	assert.Error(t, rtpSender.SetReadDeadline(time.Time{}), errRTPSenderSendNotCalled)
+	assert.NoError(t, stackA.close())
+	assert.NoError(t, stackB.close())
 }

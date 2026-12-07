@@ -1,20 +1,124 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/pion/transport/v3/test"
+	"github.com/pion/ice/v4"
+	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestICETransport_StartContextClosesOnCancel(t *testing.T) {
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	api := NewAPI()
+	gatherer, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+
+	remoteGatherer, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+
+	params, err := remoteGatherer.GetLocalParameters()
+	assert.NoError(t, err)
+	defer func() {
+		assert.NoError(t, remoteGatherer.Close())
+	}()
+
+	transport := api.NewICETransport(gatherer)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	controlling := ICERoleControlling
+	err = transport.StartContext(ctx, nil, params, &controlling)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, ICEGathererStateClosed, gatherer.State())
+	assert.Nil(t, gatherer.getAgent())
+}
+
+func TestICETransport_StartContextClearsCancelOnRoleError(t *testing.T) {
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	api := NewAPI()
+	gatherer, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+	defer func() {
+		assert.NoError(t, gatherer.Close())
+	}()
+
+	remoteGatherer, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+	defer func() {
+		assert.NoError(t, remoteGatherer.Close())
+	}()
+
+	params, err := remoteGatherer.GetLocalParameters()
+	assert.NoError(t, err)
+
+	transport := api.NewICETransport(gatherer)
+	role := ICERoleUnknown
+	err = transport.StartContext(context.Background(), nil, params, &role)
+	assert.ErrorIs(t, err, errICERoleUnknown)
+	assert.Nil(t, transport.ctxCancel)
+	assert.NotEqual(t, ICEGathererStateClosed, gatherer.State())
+	assert.NotNil(t, gatherer.getAgent())
+}
+
+func TestICETransport_StartContextStopDoesNotReportCallerCancel(t *testing.T) {
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	api := NewAPI()
+	gatherer, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+
+	remoteGatherer, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+	defer func() {
+		assert.NoError(t, remoteGatherer.Close())
+	}()
+
+	params, err := remoteGatherer.GetLocalParameters()
+	assert.NoError(t, err)
+
+	transport := api.NewICETransport(gatherer)
+	controlling := ICERoleControlling
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- transport.StartContext(context.Background(), nil, params, &controlling)
+	}()
+
+	if !assert.Eventually(t, func() bool {
+		transport.lock.RLock()
+		defer transport.lock.RUnlock()
+
+		return transport.ctxCancel != nil
+	}, time.Second, time.Millisecond) {
+		return
+	}
+
+	assert.NoError(t, transport.Stop())
+
+	select {
+	case err = <-errCh:
+		assert.Error(t, err)
+		assert.NotErrorIs(t, err, context.Canceled)
+		assert.True(t, errors.Is(err, ice.ErrCanceledByCaller) || errors.Is(err, ice.ErrClosed), "expected ICE shutdown error, got %v", err)
+	case <-time.After(time.Second):
+		assert.FailNow(t, "StartContext did not return after Stop")
+	}
+}
 
 func TestICETransport_OnConnectionStateChange(t *testing.T) {
 	report := test.CheckRoutines(t)
@@ -82,9 +186,7 @@ func TestICETransport_OnSelectedCandidatePairChange(t *testing.T) {
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 	<-iceComplete
 
-	if atomic.LoadInt32(&senderCalledCandidateChange) == 0 {
-		t.Fatalf("Sender ICETransport OnSelectedCandidateChange was never called")
-	}
+	assert.NotEmpty(t, atomic.LoadInt32(&senderCalledCandidateChange), "Sender ICETransport OnSelectedCandidateChange was never called")
 
 	closePairNow(t, pcOffer, pcAnswer)
 }
@@ -108,7 +210,7 @@ func TestICETransport_GetSelectedCandidatePair(t *testing.T) {
 	assert.False(t, statsAvailable)
 
 	assert.NoError(t, signalPair(offerer, answerer))
-	peerConnectionConnected.Wait()
+	<-peerConnectionConnected
 
 	offererSelectedPair, err = offerer.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 	assert.NoError(t, err)
@@ -125,19 +227,34 @@ func TestICETransport_GetSelectedCandidatePair(t *testing.T) {
 	closePairNow(t, offerer, answerer)
 }
 
-func TestICETransport_GetLocalParameters(t *testing.T) {
+func TestICETransport_GetLocalAndRemoteParameters(t *testing.T) {
 	offerer, answerer, err := newPair()
 	assert.NoError(t, err)
+
+	_, err = offerer.SCTP().Transport().ICETransport().GetRemoteParameters()
+	assert.Error(t, err, errICEAgentNotExist)
 
 	peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, offerer, answerer)
 
 	assert.NoError(t, signalPair(offerer, answerer))
-	peerConnectionConnected.Wait()
+	<-peerConnectionConnected
 
-	localParameters, err := offerer.SCTP().Transport().ICETransport().GetLocalParameters()
+	offerLocalParameters, err := offerer.SCTP().Transport().ICETransport().GetLocalParameters()
 	assert.NoError(t, err)
-	assert.NotEqual(t, localParameters.UsernameFragment, "")
-	assert.NotEqual(t, localParameters.Password, "")
+
+	offerRemoteParameters, err := offerer.SCTP().Transport().ICETransport().GetRemoteParameters()
+	assert.NoError(t, err)
+
+	answerLocalParameters, err := answerer.SCTP().Transport().ICETransport().GetLocalParameters()
+	assert.NoError(t, err)
+
+	answerRemoteParameters, err := answerer.SCTP().Transport().ICETransport().GetRemoteParameters()
+	assert.NoError(t, err)
+
+	assert.Equal(t, offerLocalParameters.UsernameFragment, answerRemoteParameters.UsernameFragment)
+	assert.Equal(t, offerLocalParameters.Password, answerRemoteParameters.Password)
+	assert.Equal(t, answerLocalParameters.UsernameFragment, offerRemoteParameters.UsernameFragment)
+	assert.Equal(t, answerLocalParameters.Password, offerRemoteParameters.Password)
 
 	closePairNow(t, offerer, answerer)
 }

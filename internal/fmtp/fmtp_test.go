@@ -1,11 +1,12 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package fmtp
 
 import (
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestParseParameters(t *testing.T) {
@@ -47,26 +48,30 @@ func TestParseParameters(t *testing.T) {
 	} {
 		t.Run(ca.name, func(t *testing.T) {
 			parameters := parseParameters(ca.line)
-			if !reflect.DeepEqual(parameters, ca.parameters) {
-				t.Errorf("expected '%v', got '%v'", ca.parameters, parameters)
-			}
+			assert.Equal(t, ca.parameters, parameters)
 		})
 	}
 }
 
 func TestParse(t *testing.T) {
 	for _, ca := range []struct {
-		name     string
-		mimeType string
-		line     string
-		expected FMTP
+		name      string
+		mimeType  string
+		clockRate uint32
+		channels  uint16
+		line      string
+		expected  FMTP
 	}{
 		{
 			"generic",
 			"generic",
+			90000,
+			2,
 			"key-name=value",
 			&genericFMTP{
-				mimeType: "generic",
+				mimeType:  "generic",
+				clockRate: 90000,
+				channels:  2,
 				parameters: map[string]string{
 					"key-name": "value",
 				},
@@ -75,9 +80,13 @@ func TestParse(t *testing.T) {
 		{
 			"generic case normalization",
 			"generic",
+			90000,
+			2,
 			"Key=value",
 			&genericFMTP{
-				mimeType: "generic",
+				mimeType:  "generic",
+				clockRate: 90000,
+				channels:  2,
 				parameters: map[string]string{
 					"key": "value",
 				},
@@ -86,8 +95,24 @@ func TestParse(t *testing.T) {
 		{
 			"h264",
 			"video/h264",
+			90000,
+			0,
 			"key-name=value",
 			&h264FMTP{
+				clockRate: 90000,
+				parameters: map[string]string{
+					"key-name": "value",
+				},
+			},
+		},
+		{
+			"h265",
+			"video/h265",
+			90000,
+			0,
+			"key-name=value",
+			&h265FMTP{
+				clockRate: 90000,
 				parameters: map[string]string{
 					"key-name": "value",
 				},
@@ -96,8 +121,11 @@ func TestParse(t *testing.T) {
 		{
 			"vp9",
 			"video/vp9",
+			90000,
+			0,
 			"key-name=value",
 			&vp9FMTP{
+				clockRate: 90000,
 				parameters: map[string]string{
 					"key-name": "value",
 				},
@@ -106,8 +134,11 @@ func TestParse(t *testing.T) {
 		{
 			"av1",
 			"video/av1",
+			90000,
+			0,
 			"key-name=value",
 			&av1FMTP{
+				clockRate: 90000,
 				parameters: map[string]string{
 					"key-name": "value",
 				},
@@ -115,20 +146,19 @@ func TestParse(t *testing.T) {
 		},
 	} {
 		t.Run(ca.name, func(t *testing.T) {
-			f := Parse(ca.mimeType, ca.line)
-			if !reflect.DeepEqual(ca.expected, f) {
-				t.Errorf("expected '%v', got '%v'", ca.expected, f)
-			}
+			f := Parse(ca.mimeType, ca.clockRate, ca.channels, ca.line)
 
-			if f.MimeType() != ca.mimeType {
-				t.Errorf("Expected '%v', got '%s'", ca.mimeType, f.MimeType())
-			}
+			assert.Equal(t, ca.expected, f)
+			assert.Equal(t, ca.mimeType, f.MimeType())
 		})
 	}
 }
 
 func TestMatch(t *testing.T) {
 	consistString := map[bool]string{true: "consist", false: "inconsist"}
+	parseH265 := func(line string) FMTP {
+		return Parse("video/h265", 90000, 0, line)
+	}
 
 	for _, ca := range []struct {
 		name    string
@@ -178,6 +208,27 @@ func TestMatch(t *testing.T) {
 			true,
 		},
 		{
+			"generic inferred channels",
+			&genericFMTP{
+				mimeType: "generic",
+				channels: 1,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType: "generic",
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			true,
+		},
+		{
 			"generic inconsistent different kind",
 			&genericFMTP{
 				mimeType: "generic",
@@ -202,6 +253,52 @@ func TestMatch(t *testing.T) {
 			},
 			&genericFMTP{
 				mimeType: "generic2",
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			false,
+		},
+		{
+			"generic inconsistent different clock rate",
+			&genericFMTP{
+				mimeType:  "generic",
+				clockRate: 90000,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType:  "generic",
+				clockRate: 48000,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			false,
+		},
+		{
+			"generic inconsistent different channels",
+			&genericFMTP{
+				mimeType:  "generic",
+				clockRate: 90000,
+				channels:  2,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType:  "generic",
+				clockRate: 90000,
+				channels:  1,
 				parameters: map[string]string{
 					"key1": "value1",
 					"key2": "value2",
@@ -355,6 +452,42 @@ func TestMatch(t *testing.T) {
 			false,
 		},
 		{
+			"h265 downgraded level",
+			parseH265("level-id=186;profile-id=1;tier-flag=0;tx-mode=SRST"),
+			parseH265("level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST"),
+			true,
+		},
+		{
+			"h265 inferred defaults and ignored sprop parameter",
+			parseH265(""),
+			parseH265("profile-id=1;tier-flag=0;tx-mode=srst;sprop-vps=ignored"),
+			true,
+		},
+		{
+			"h265 inconsistent different kind",
+			parseH265(""),
+			&genericFMTP{},
+			false,
+		},
+		{
+			"h265 inconsistent different profile",
+			parseH265("profile-id=1"),
+			parseH265("profile-id=2"),
+			false,
+		},
+		{
+			"h265 inconsistent different tier",
+			parseH265("tier-flag=0"),
+			parseH265("tier-flag=1"),
+			false,
+		},
+		{
+			"h265 inconsistent different transmission mode",
+			parseH265("tx-mode=SRST"),
+			parseH265("tx-mode=MRST"),
+			false,
+		},
+		{
 			"vp9 equal",
 			&vp9FMTP{
 				parameters: map[string]string{
@@ -498,23 +631,154 @@ func TestMatch(t *testing.T) {
 			},
 			false,
 		},
+		{
+			"pcmu channels",
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 8000,
+				channels:  0,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 8000,
+				channels:  1,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			true,
+		},
+		{
+			"pcmu inconsistent channels",
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 8000,
+				channels:  0,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 8000,
+				channels:  2,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			false,
+		},
+		{
+			"pcmu clockrate",
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 0,
+				channels:  0,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 8000,
+				channels:  0,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			true,
+		},
+		{
+			"pcmu inconsistent clockrate",
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 0,
+				channels:  0,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType:  "audio/pcmu",
+				clockRate: 16000,
+				channels:  0,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			false,
+		},
+		{
+			"opus clockrate",
+			&genericFMTP{
+				mimeType:  "audio/opus",
+				clockRate: 0,
+				channels:  0,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			&genericFMTP{
+				mimeType:  "audio/opus",
+				clockRate: 48000,
+				channels:  2,
+				parameters: map[string]string{
+					"key1": "value1",
+					"key2": "value2",
+					"key3": "value3",
+				},
+			},
+			true,
+		},
 	} {
 		t.Run(ca.name, func(t *testing.T) {
 			c := ca.a.Match(ca.b)
-			if c != ca.consist {
-				t.Errorf(
-					"'%s' and '%s' are expected to be %s, but treated as %s",
-					ca.a, ca.b, consistString[ca.consist], consistString[c],
-				)
-			}
+			assert.Equal(t, ca.consist, c)
+			assert.Equal(t, ca.consist, c, "'%s' and '%s' are expected to be %s, but treated as %s", ca.a, ca.b, consistString[ca.consist], consistString[c])
 
 			c = ca.b.Match(ca.a)
-			if c != ca.consist {
-				t.Errorf(
-					"'%s' and '%s' are expected to be %s, but treated as %s",
-					ca.a, ca.b, consistString[ca.consist], consistString[c],
-				)
-			}
+			assert.Equalf(t, ca.consist, c, "'%s' and '%s' are expected to be %s, but treated as %s", ca.b, ca.a, consistString[ca.consist], consistString[c])
+		})
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	for _, ca := range []struct {
+		mimeType  string
+		clockRate uint32
+		channels  uint16
+	}{
+		{"audio/opus", 48000, 2},
+		{"audio/OPUS", 48000, 2},
+		{"audio/pcmu", 8000, 1},
+		{"audio/PCMA", 8000, 1},
+		{"audio/multiopus", 90000, 1},
+		{"video/vp8", 90000, 0},
+	} {
+		t.Run(ca.mimeType, func(t *testing.T) {
+			assert.Equal(t, ca.clockRate, DefaultClockRate(ca.mimeType))
+			assert.Equal(t, ca.channels, defaultChannels(ca.mimeType))
 		})
 	}
 }

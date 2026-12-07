@@ -1,9 +1,10 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package fmtp
 
 type vp9FMTP struct {
+	clockRate  uint32
 	parameters map[string]string
 }
 
@@ -12,8 +13,12 @@ func (h *vp9FMTP) MimeType() string {
 }
 
 func (h *vp9FMTP) Match(b FMTP) bool {
-	c, ok := b.(*vp9FMTP)
+	other, ok := b.(*vp9FMTP)
 	if !ok {
+		return false
+	}
+
+	if !ClockRateEqual(h.MimeType(), h.clockRate, other.clockRate) {
 		return false
 	}
 
@@ -24,7 +29,7 @@ func (h *vp9FMTP) Match(b FMTP) bool {
 	if !ok {
 		hProfileID = "0"
 	}
-	cProfileID, ok := c.parameters["profile-id"]
+	cProfileID, ok := other.parameters["profile-id"]
 	if !ok {
 		cProfileID = "0"
 	}
@@ -37,5 +42,6 @@ func (h *vp9FMTP) Match(b FMTP) bool {
 
 func (h *vp9FMTP) Parameter(key string) (string, bool) {
 	v, ok := h.parameters[key]
+
 	return v, ok
 }

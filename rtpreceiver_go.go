@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -23,10 +22,12 @@ func (r *RTPReceiver) SetRTPParameters(params RTPParameters) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	for ndx, codec := range params.Codecs {
+	for ndx, codec := range params.Codecs[:min(len(params.Codecs), len(r.tracks))] {
 		currentTrack := r.tracks[ndx].track
 
-		r.tracks[ndx].streamInfo.RTPHeaderExtensions = headerExtensions
+		if info := r.tracks[ndx].streamInfo; info != nil {
+			info.RTPHeaderExtensions = headerExtensions
+		}
 
 		currentTrack.mu.Lock()
 		currentTrack.codec = codec

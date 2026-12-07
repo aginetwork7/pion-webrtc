@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -11,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/transport/v3/test"
+	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -34,10 +33,7 @@ func TestDataChannel_ORTC_SCTPTransport(t *testing.T) {
 	assert.NoError(t, signalORTCPair(stackA, stackB))
 
 	var id uint16 = 1
-	_, err = stackA.api.NewDataChannel(stackA.sctp, &DataChannelParameters{
-		Label: "Foo",
-		ID:    &id,
-	})
+	_, err = stackA.api.NewDataChannel(stackA.sctp, &DataChannelParameters{Label: "Foo", ID: &id})
 	assert.NoError(t, err)
 
 	assert.NoError(t, <-getSelectedCandidatePairErrChan)
