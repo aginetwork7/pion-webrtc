@@ -628,7 +628,10 @@ func addTransceiverSDP(
 		WithPropertyAttribute(sdp.AttrKeyRTCPMux).
 		WithPropertyAttribute(sdp.AttrKeyRTCPRsize)
 
-	codecs := transceiver.getCodecs()
+	var codecs []RTPCodecParameters
+	if !mediaSection.rejected {
+		codecs = transceiver.getCodecs()
+	}
 	if mediaSection.remoteOffer != nil && !hasCommonCodec(mediaSection.remoteOffer, codecs) {
 		codecs = nil
 	}
@@ -647,7 +650,7 @@ func addTransceiverSDP(
 	}
 	if len(codecs) == 0 {
 		// If we are sender and we have no codecs throw an error early
-		if mediaSection.remoteOffer == nil && transceiver.Sender() != nil {
+		if mediaSection.remoteOffer == nil && !mediaSection.rejected && transceiver.Sender() != nil {
 			return false, ErrSenderWithNoCodecs
 		}
 
@@ -758,6 +761,8 @@ type mediaSection struct {
 	matchExtensions map[string]int
 	rids            []*simulcastRid
 	cryptex         bool
+	// rejected generates the m-section rejected (port 0), see rejected_transceiver.go.
+	rejected bool
 }
 
 func bundleMatchFromRemote(matchBundleGroup *string) func(mid string) bool {
