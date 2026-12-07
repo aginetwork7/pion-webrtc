@@ -1,7 +1,8 @@
-# Placeholder for the status check named "test" that the aginetwork7
-# organization rules require on main. It checks nothing: the real lint is
-# upstream's lint.yaml (Lint / Go, Lint / Metadata). The job must keep the
-# name "test", which is what the rules match.
+# The status check named "test" that the aginetwork7 organization rules
+# require on main: it runs the tests, so a PR that breaks them cannot be
+# merged. The job must keep the name "test", which is what the rules match.
+# Upstream's workflows (test.yaml, lint.yaml) run as well; their checks are
+# not required here (their coverage upload needs a Codecov token).
 name: Required checks
 
 on:
@@ -14,5 +15,14 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: print
-        run: echo "Placeholder for the required 'test' check; see lint.yaml for the lint."
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: go test ./...
