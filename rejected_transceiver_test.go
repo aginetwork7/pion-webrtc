@@ -84,7 +84,7 @@ func negotiateRejecting(
 	return parsed
 }
 
-func requireRejected(t *testing.T, answer *sdp.SessionDescription, mids map[string]bool) {
+func assertRejected(t *testing.T, answer *sdp.SessionDescription, mids map[string]bool) {
 	t.Helper()
 
 	for _, media := range answer.MediaDescriptions {
@@ -123,7 +123,7 @@ func TestRejectedTransceiversRemoved(t *testing.T) {
 			sender, err = answerer.AddTrack(track)
 			require.NoError(t, err)
 		})
-		requireRejected(t, answer, rejected)
+		assertRejected(t, answer, rejected)
 		require.Len(t, answerer.GetTransceivers(), 1)
 		assert.Equal(t, offererTransceiver.Mid(), answerer.GetTransceivers()[0].Mid())
 		assert.Equal(t, sender, answerer.GetTransceivers()[0].Sender())
@@ -131,7 +131,7 @@ func TestRejectedTransceiversRemoved(t *testing.T) {
 		rejected[offererTransceiver.Mid()] = true
 		require.NoError(t, offererTransceiver.Stop())
 		answer = negotiateRejecting(t, offerer, answerer, rejected, nil)
-		requireRejected(t, answer, rejected)
+		assertRejected(t, answer, rejected)
 		assert.Empty(t, answerer.GetTransceivers())
 		assert.Error(t, answerer.RemoveTrack(sender), "the sender went with its transceiver")
 		assert.Nil(t, sender.Track(), "the track of a removed sender is released")
@@ -139,7 +139,7 @@ func TestRejectedTransceiversRemoved(t *testing.T) {
 
 	// once more, with nothing new: the rejected m-sections alone
 	answer := negotiateRejecting(t, offerer, answerer, rejected, nil)
-	requireRejected(t, answer, rejected)
+	assertRejected(t, answer, rejected)
 	assert.Empty(t, answerer.GetTransceivers())
 }
 
@@ -208,14 +208,14 @@ func TestRejectedTransceiversRecycledMediaSection(t *testing.T) {
 		mid := fmt.Sprintf("video%d", i)
 		track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, mid, mid)
 		require.NoError(t, err)
-		requireRejected(t, answer(offer(mid, false), func() {
+		assertRejected(t, answer(offer(mid, false), func() {
 			_, err = answerer.AddTrack(track)
 			require.NoError(t, err)
 		}), nil)
 		require.Len(t, answerer.GetTransceivers(), 1)
 		assert.Equal(t, mid, answerer.GetTransceivers()[0].Mid())
 
-		requireRejected(t, answer(offer(mid, true), nil), map[string]bool{mid: true})
+		assertRejected(t, answer(offer(mid, true), nil), map[string]bool{mid: true})
 		assert.Empty(t, answerer.GetTransceivers())
 	}
 }
@@ -228,7 +228,9 @@ func TestRejectedMediaSectionDoesNotTakeFreeTransceiver(t *testing.T) {
 	require.NoError(t, err)
 	defer closePairNow(t, offerer, answerer)
 
-	stopped, err := offerer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
+	rejectedTransceiver, err := offerer.AddTransceiverFromKind(
+		RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly},
+	)
 	require.NoError(t, err)
 	wanted, err := offerer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	require.NoError(t, err)
@@ -241,7 +243,7 @@ func TestRejectedMediaSectionDoesNotTakeFreeTransceiver(t *testing.T) {
 	sender, err := answerer.AddTrack(track)
 	require.NoError(t, err)
 	require.NoError(t, answerer.SetRemoteDescription(SessionDescription{
-		Type: SDPTypeOffer, SDP: rejectMids(t, offer.SDP, map[string]bool{stopped.Mid(): true}),
+		Type: SDPTypeOffer, SDP: rejectMids(t, offer.SDP, map[string]bool{rejectedTransceiver.Mid(): true}),
 	}))
 	answer, err := answerer.CreateAnswer(nil)
 	require.NoError(t, err)
@@ -291,4 +293,93 @@ func TestIsRejectedMediaSection(t *testing.T) {
 	assert.True(t, isRejectedMediaSection(media(0, sdp.Attribute{Key: "inactive"})))
 	assert.False(t, isRejectedMediaSection(media(9)))
 	assert.False(t, isRejectedMediaSection(media(0, sdp.Attribute{Key: "bundle-only"})))
+}
+
+// A transceiver whose Stop did not get to its receiver (the sender failed to stop) has
+// its receiver stopped as it is removed: Close does not reach it anymore.
+func TestRemoveRejectedTransceiversStopsReceiver(t *testing.T) {
+	pc, err := NewPeerConnection(Configuration{})
+	require.NoError(t, err)
+	defer closePairNow(t, pc, pc)
+
+	transceiver, err := pc.AddTransceiverFromKind(RTPCodecTypeVideo)
+	require.NoError(t, err)
+	require.NoError(t, transceiver.SetMid("0"))
+	transceiver.stopped.Store(true) // as Stop leaves it when the sender fails to stop
+
+	pc.removeRejectedTransceivers(&sdp.SessionDescription{
+		MediaDescriptions: []*sdp.MediaDescription{{
+			MediaName:  sdp.MediaName{Media: "video", Port: sdp.RangedPort{Value: 0}},
+			Attributes: []sdp.Attribute{{Key: sdp.AttrKeyMID, Value: "0"}},
+		}},
+	})
+
+	assert.Empty(t, pc.GetTransceivers())
+	select {
+	case <-transceiver.Receiver().closedChan:
+	default:
+		assert.Fail(t, "the receiver of the removed transceiver is not stopped")
+	}
+}
+
+// After its transceivers are removed, the answerer makes an offer of its own: the
+// rejected m-sections keep their places, rejected, and the negotiation succeeds.
+func TestRejectedTransceiversReofferAfterRemoval(t *testing.T) {
+	offerer, err := NewPeerConnection(Configuration{})
+	require.NoError(t, err)
+	answerer, err := NewPeerConnection(Configuration{})
+	require.NoError(t, err)
+	defer closePairNow(t, offerer, answerer)
+
+	_, err = offerer.CreateDataChannel("data", nil)
+	require.NoError(t, err)
+	rejected := map[string]bool{}
+	negotiateRejecting(t, offerer, answerer, rejected, nil)
+
+	rejectedMids := []string{}
+	for i := range 3 {
+		offererTransceiver, addErr := offerer.AddTransceiverFromKind(
+			RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly},
+		)
+		require.NoError(t, addErr)
+		videoTrack, trackErr := NewTrackLocalStaticSample(
+			RTPCodecCapability{MimeType: MimeTypeVP8}, fmt.Sprintf("video%d", i), fmt.Sprintf("stream%d", i),
+		)
+		require.NoError(t, trackErr)
+		negotiateRejecting(t, offerer, answerer, rejected, func() {
+			_, addTrackErr := answerer.AddTrack(videoTrack)
+			require.NoError(t, addTrackErr)
+		})
+		rejected[offererTransceiver.Mid()] = true
+		rejectedMids = append(rejectedMids, offererTransceiver.Mid())
+		require.NoError(t, offererTransceiver.Stop())
+		negotiateRejecting(t, offerer, answerer, rejected, nil)
+	}
+	require.Empty(t, answerer.GetTransceivers())
+
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "own", "own")
+	require.NoError(t, err)
+	_, err = answerer.AddTrack(track)
+	require.NoError(t, err)
+	offer, err := answerer.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, answerer.SetLocalDescription(offer))
+
+	var parsed sdp.SessionDescription
+	require.NoError(t, parsed.UnmarshalString(offer.SDP))
+	require.Len(t, parsed.MediaDescriptions, 1+len(rejectedMids)+1)
+	for i, mid := range rejectedMids {
+		media := parsed.MediaDescriptions[1+i]
+		assert.Equal(t, mid, getMidValue(media))
+		assert.True(t, isRejectedMediaSection(media), "m-section %s", mid)
+	}
+	assert.False(t, isRejectedMediaSection(parsed.MediaDescriptions[len(parsed.MediaDescriptions)-1]))
+
+	require.NoError(t, offerer.SetRemoteDescription(offer))
+	answer, err := offerer.CreateAnswer(nil)
+	require.NoError(t, err)
+	require.NoError(t, offerer.SetLocalDescription(answer))
+	require.NoError(t, answerer.SetRemoteDescription(answer))
+	require.Len(t, answerer.GetTransceivers(), 1)
+	assert.Equal(t, track, answerer.GetTransceivers()[0].Sender().Track())
 }

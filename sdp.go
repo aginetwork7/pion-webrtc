@@ -649,12 +649,16 @@ func addTransceiverSDP(
 		}
 	}
 	if len(codecs) == 0 {
-		// If we are sender and we have no codecs throw an error early
+		// A sender with no codecs is an error only in an offer we generate. An answer with no
+		// codec in common with the remote offer, or a rejected m-section (mediaSection.rejected:
+		// the offer rejected it or its transceiver was removed, see rejected_transceiver.go),
+		// still has to be answered, so the m-section is rejected below instead.
 		if mediaSection.remoteOffer == nil && !mediaSection.rejected && transceiver.Sender() != nil {
 			return false, ErrSenderWithNoCodecs
 		}
 
-		// Explicitly reject track if we don't have the codec
+		// Explicitly reject the m-section (port 0, a=inactive) when we don't have the codec or
+		// mediaSection.rejected is set; codecs is left empty above in both cases.
 		// We need to include connection information even if we're rejecting a track, otherwise Firefox will fail to
 		// parse the SDP with an error like:
 		// SIPCC Failed to parse SDP: SDP Parse Error on line 50:  c= connection line not specified for every media level,

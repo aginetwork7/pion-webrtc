@@ -3538,7 +3538,7 @@ func (pc *PeerConnection) generateMatchedSDP(
 			transceiver, localTransceivers = findByMid(midValue, localTransceivers)
 			if transceiver == nil && isRejectedMediaSection(media) {
 				// its transceiver was removed, see rejected_transceiver.go
-				mediaSections = append(mediaSections, pc.rejectedMediaSection(midValue, kind))
+				mediaSections = append(mediaSections, pc.newRejectedMediaSection(midValue, kind))
 
 				continue
 			}
