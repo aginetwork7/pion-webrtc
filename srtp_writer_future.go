@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -17,17 +16,22 @@ import (
 )
 
 // srtpWriterFuture blocks Read/Write calls until
-// the SRTP Session is available
+// the SRTP Session is available.
 type srtpWriterFuture struct {
 	ssrc           SSRC
 	rtpSender      *RTPSender
-	rtcpReadStream atomic.Value // *srtp.ReadStreamSRTCP
-	rtpWriteStream atomic.Value // *srtp.WriteStreamSRTP
+	rtcpReadStream atomic.Pointer[srtp.ReadStreamSRTCP]
+	rtpWriteStream atomic.Pointer[srtp.WriteStreamSRTP]
 	mu             sync.Mutex
 	closed         bool
 }
 
-func (s *srtpWriterFuture) init(returnWhenNoSRTP bool) error {
+func (s *srtpWriterFuture) init(returnWhenNoSRTP bool) error { //nolint:cyclop
+	// Sending needs SRTP, which otherwise starts only when a negotiation
+	// brings media, and never on the ORTC path.
+	if err := s.rtpSender.transport.wantSRTP(); err != nil {
+		return err
+	}
 	if returnWhenNoSRTP {
 		select {
 		case <-s.rtpSender.stopCalled:
@@ -73,6 +77,7 @@ func (s *srtpWriterFuture) init(returnWhenNoSRTP bool) error {
 
 	s.rtcpReadStream.Store(rtcpReadStream)
 	s.rtpWriteStream.Store(rtpWriteStream)
+
 	return nil
 }
 
@@ -85,7 +90,7 @@ func (s *srtpWriterFuture) Close() error {
 	}
 	s.closed = true
 
-	if value, ok := s.rtcpReadStream.Load().(*srtp.ReadStreamSRTCP); ok {
+	if value := s.rtcpReadStream.Load(); value != nil {
 		return value.Close()
 	}
 
@@ -93,7 +98,7 @@ func (s *srtpWriterFuture) Close() error {
 }
 
 func (s *srtpWriterFuture) Read(b []byte) (n int, err error) {
-	if value, ok := s.rtcpReadStream.Load().(*srtp.ReadStreamSRTCP); ok {
+	if value := s.rtcpReadStream.Load(); value != nil {
 		return value.Read(b)
 	}
 
@@ -105,7 +110,7 @@ func (s *srtpWriterFuture) Read(b []byte) (n int, err error) {
 }
 
 func (s *srtpWriterFuture) SetReadDeadline(t time.Time) error {
-	if value, ok := s.rtcpReadStream.Load().(*srtp.ReadStreamSRTCP); ok {
+	if value := s.rtcpReadStream.Load(); value != nil {
 		return value.SetReadDeadline(t)
 	}
 
@@ -117,7 +122,7 @@ func (s *srtpWriterFuture) SetReadDeadline(t time.Time) error {
 }
 
 func (s *srtpWriterFuture) WriteRTP(header *rtp.Header, payload []byte) (int, error) {
-	if value, ok := s.rtpWriteStream.Load().(*srtp.WriteStreamSRTP); ok {
+	if value := s.rtpWriteStream.Load(); value != nil {
 		return value.WriteRTP(header, payload)
 	}
 
@@ -129,7 +134,7 @@ func (s *srtpWriterFuture) WriteRTP(header *rtp.Header, payload []byte) (int, er
 }
 
 func (s *srtpWriterFuture) Write(b []byte) (int, error) {
-	if value, ok := s.rtpWriteStream.Load().(*srtp.WriteStreamSRTP); ok {
+	if value := s.rtpWriteStream.Load(); value != nil {
 		return value.Write(b)
 	}
 

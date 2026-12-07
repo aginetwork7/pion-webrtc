@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -19,7 +18,7 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
-	"github.com/pion/transport/v3/test"
+	"github.com/pion/transport/v5/test"
 	"github.com/pion/webrtc/v4/internal/util"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
@@ -27,12 +26,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func sendVideoUntilDone(done <-chan struct{}, t *testing.T, tracks []*TrackLocalStaticSample) {
+func sendVideoUntilDone(t *testing.T, done <-chan struct{}, tracks []*TrackLocalStaticSample) {
+	t.Helper()
+
 	for {
 		select {
 		case <-time.After(20 * time.Millisecond):
 			for _, track := range tracks {
-				assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second}))
+				assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: 20 * time.Millisecond}))
 			}
 		case <-done:
 			return
@@ -64,6 +65,7 @@ func sdpMidHasSsrc(offer SessionDescription, mid string, ssrc SSRC) bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -89,7 +91,6 @@ func TestPeerConnection_Renegotiation_AddRecvonlyTransceiver(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			lim := test.TimeOut(time.Second * 30)
 			defer lim.Stop()
@@ -98,23 +99,14 @@ func TestPeerConnection_Renegotiation_AddRecvonlyTransceiver(t *testing.T) {
 			defer report()
 
 			pcOffer, pcAnswer, err := newPair()
-			if err != nil {
-				t.Fatal(err)
-			}
+			assert.NoError(t, err)
 
-			_, err = pcOffer.AddTransceiverFromKind(
-				RTPCodecTypeVideo,
-				RTPTransceiverInit{
-					Direction: RTPTransceiverDirectionRecvonly,
-				},
-			)
+			_, err = pcOffer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 			assert.NoError(t, err)
 
 			assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
-			localTrack, err := NewTrackLocalStaticSample(
-				RTPCodecCapability{MimeType: "video/VP8"}, "track-one", "stream-one",
-			)
+			localTrack, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: "video/VP8"}, "track-one", "stream-one")
 			require.NoError(t, err)
 
 			if tc.answererSends {
@@ -139,19 +131,18 @@ func TestPeerConnection_Renegotiation_AddRecvonlyTransceiver(t *testing.T) {
 				assert.NoError(t, signalPair(pcOffer, pcAnswer))
 			}
 
-			sendVideoUntilDone(onTrackFired.Done(), t, []*TrackLocalStaticSample{localTrack})
+			sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{localTrack})
 
 			closePairNow(t, pcOffer, pcAnswer)
 		})
 	}
 }
 
-/*
-*  Assert the following behaviors
-* - We are able to call AddTrack after signaling
-* - OnTrack is NOT called on the other side until after SetRemoteDescription
-* - We are able to re-negotiate and AddTrack is properly called
- */
+//	Assert the following behaviors
+//
+// - We are able to call AddTrack after signaling
+// - OnTrack is NOT called on the other side until after SetRemoteDescription
+// - We are able to re-negotiate and AddTrack is properly called.
 func TestPeerConnection_Renegotiation_AddTrack(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -160,16 +151,12 @@ func TestPeerConnection_Renegotiation_AddTrack(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
-	haveRenegotiated := &atomicBool{}
+	haveRenegotiated := &atomic.Bool{}
 	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
 	pcAnswer.OnTrack(func(*TrackRemote, *RTPReceiver) {
-		if !haveRenegotiated.get() {
-			t.Fatal("OnTrack was called before renegotiation")
-		}
+		assert.True(t, haveRenegotiated.Load(), "OnTrack was called before renegotiation")
 		onTrackFiredFunc()
 	})
 
@@ -190,7 +177,7 @@ func TestPeerConnection_Renegotiation_AddTrack(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	haveRenegotiated.set(true)
+	haveRenegotiated.Store(true)
 	assert.False(t, sender.isNegotiated())
 	offer, err := pcOffer.CreateOffer(nil)
 	assert.True(t, sender.isNegotiated())
@@ -210,12 +197,12 @@ func TestPeerConnection_Renegotiation_AddTrack(t *testing.T) {
 	pcOffer.ops.Done()
 	assert.Equal(t, 1, len(vp8Track.rtpTrack.bindings))
 
-	sendVideoUntilDone(onTrackFired.Done(), t, []*TrackLocalStaticSample{vp8Track})
+	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{vp8Track})
 
 	closePairNow(t, pcOffer, pcAnswer)
 }
 
-// Assert that adding tracks across multiple renegotiations performs as expected
+// Assert that adding tracks across multiple renegotiations performs as expected.
 func TestPeerConnection_Renegotiation_AddTrack_Multiple(t *testing.T) {
 	addTrackWithLabel := func(trackID string, pcOffer, pcAnswer *PeerConnection) *TrackLocalStaticSample {
 		_, err := pcAnswer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
@@ -242,9 +229,7 @@ func TestPeerConnection_Renegotiation_AddTrack_Multiple(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	pcAnswer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
 		onTrackCount[track.ID()]++
@@ -256,7 +241,7 @@ func TestPeerConnection_Renegotiation_AddTrack_Multiple(t *testing.T) {
 	for i := range trackIDs {
 		outboundTracks = append(outboundTracks, addTrackWithLabel(trackIDs[i], pcOffer, pcAnswer))
 		assert.NoError(t, signalPair(pcOffer, pcAnswer))
-		sendVideoUntilDone(onTrackChan, t, outboundTracks)
+		sendVideoUntilDone(t, onTrackChan, outboundTracks)
 	}
 
 	closePairNow(t, pcOffer, pcAnswer)
@@ -281,17 +266,13 @@ func TestPeerConnection_Renegotiation_AddTrack_Rename(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
-	haveRenegotiated := &atomicBool{}
+	haveRenegotiated := &atomic.Bool{}
 	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
 	var atomicRemoteTrack atomic.Value
 	pcOffer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
-		if !haveRenegotiated.get() {
-			t.Fatal("OnTrack was called before renegotiation")
-		}
+		assert.True(t, haveRenegotiated.Load(), "OnTrack was called before renegotiation")
 		onTrackFiredFunc()
 		atomicRemoteTrack.Store(track)
 	})
@@ -308,10 +289,10 @@ func TestPeerConnection_Renegotiation_AddTrack_Rename(t *testing.T) {
 	vp8Track.rtpTrack.id = "foo2"
 	vp8Track.rtpTrack.streamID = "bar2"
 
-	haveRenegotiated.set(true)
+	haveRenegotiated.Store(true)
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
-	sendVideoUntilDone(onTrackFired.Done(), t, []*TrackLocalStaticSample{vp8Track})
+	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{vp8Track})
 
 	closePairNow(t, pcOffer, pcAnswer)
 
@@ -323,7 +304,7 @@ func TestPeerConnection_Renegotiation_AddTrack_Rename(t *testing.T) {
 }
 
 // TestPeerConnection_Transceiver_Mid tests that we'll provide the same
-// transceiver for a media id on successive offer/answer
+// transceiver for a media id on successive offer/answer.
 func TestPeerConnection_Transceiver_Mid(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -450,6 +431,7 @@ func TestPeerConnection_Renegotiation_CodecChange(t *testing.T) {
 		for {
 			if _, _, readErr := track.ReadRTP(); errors.Is(readErr, io.EOF) {
 				tracksClosed <- struct{}{}
+
 				return
 			}
 		}
@@ -467,7 +449,7 @@ func TestPeerConnection_Renegotiation_CodecChange(t *testing.T) {
 	require.Equal(t, "0", transceivers[0].Mid())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go sendVideoUntilDone(ctx.Done(), t, []*TrackLocalStaticSample{track1})
+	go sendVideoUntilDone(t, ctx.Done(), []*TrackLocalStaticSample{track1})
 
 	remoteTrack1 := <-tracksCh
 	cancel()
@@ -492,7 +474,7 @@ func TestPeerConnection_Renegotiation_CodecChange(t *testing.T) {
 	require.Equal(t, "0", transceivers[0].Mid())
 
 	ctx, cancel = context.WithCancel(context.Background())
-	go sendVideoUntilDone(ctx.Done(), t, []*TrackLocalStaticSample{track2})
+	go sendVideoUntilDone(t, ctx.Done(), []*TrackLocalStaticSample{track2})
 
 	remoteTrack2 := <-tracksCh
 	cancel()
@@ -517,9 +499,7 @@ func TestPeerConnection_Renegotiation_RemoveTrack(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	_, err = pcAnswer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
@@ -539,13 +519,14 @@ func TestPeerConnection_Renegotiation_RemoveTrack(t *testing.T) {
 		for {
 			if _, _, err := track.ReadRTP(); errors.Is(err, io.EOF) {
 				trackClosedFunc()
+
 				return
 			}
 		}
 	})
 
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
-	sendVideoUntilDone(onTrackFired.Done(), t, []*TrackLocalStaticSample{vp8Track})
+	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{vp8Track})
 
 	assert.NoError(t, pcOffer.RemoveTrack(sender))
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
@@ -562,9 +543,7 @@ func TestPeerConnection_RoleSwitch(t *testing.T) {
 	defer report()
 
 	pcFirstOfferer, pcSecondOfferer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
 	pcFirstOfferer.OnTrack(func(*TrackRemote, *RTPReceiver) {
@@ -574,7 +553,8 @@ func TestPeerConnection_RoleSwitch(t *testing.T) {
 	assert.NoError(t, signalPair(pcFirstOfferer, pcSecondOfferer))
 
 	// Add a new Track to the second offerer
-	// This asserts that it will match the ordering of the last RemoteDescription, but then also add new Transceivers to the end
+	// This asserts that it will match the ordering of the last RemoteDescription,
+	// but then also add new Transceivers to the end.
 	_, err = pcFirstOfferer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
 
@@ -585,14 +565,14 @@ func TestPeerConnection_RoleSwitch(t *testing.T) {
 	assert.NoError(t, err)
 
 	assert.NoError(t, signalPair(pcSecondOfferer, pcFirstOfferer))
-	sendVideoUntilDone(onTrackFired.Done(), t, []*TrackLocalStaticSample{vp8Track})
+	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{vp8Track})
 
 	closePairNow(t, pcFirstOfferer, pcSecondOfferer)
 }
 
 // Assert that renegotiation doesn't attempt to gather ICE twice
 // Before we would attempt to gather multiple times and would put
-// the PeerConnection into a broken state
+// the PeerConnection into a broken state.
 func TestPeerConnection_Renegotiation_Trickle(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -605,16 +585,8 @@ func TestPeerConnection_Renegotiation_Trickle(t *testing.T) {
 	api := NewAPI(WithSettingEngine(settingEngine))
 
 	// Invalid STUN server on purpose, will stop ICE Gathering from completing in time
-	pcOffer, pcAnswer, err := api.newPair(Configuration{
-		ICEServers: []ICEServer{
-			{
-				URLs: []string{"stun:127.0.0.1:5000"},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	pcOffer, pcAnswer, err := api.newPair(Configuration{ICEServers: []ICEServer{{URLs: []string{"stun:127.0.0.1:5000"}}}})
+	assert.NoError(t, err)
 
 	_, err = pcOffer.CreateDataChannel("test-channel", nil)
 	assert.NoError(t, err)
@@ -667,9 +639,7 @@ func TestPeerConnection_Renegotiation_SetLocalDescription(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	onTrackFired, onTrackFiredFunc := context.WithCancel(context.Background())
 	pcOffer.OnTrack(func(*TrackRemote, *RTPReceiver) {
@@ -709,13 +679,13 @@ func TestPeerConnection_Renegotiation_SetLocalDescription(t *testing.T) {
 
 	assert.NoError(t, pcOffer.SetRemoteDescription(answer))
 
-	sendVideoUntilDone(onTrackFired.Done(), t, []*TrackLocalStaticSample{localTrack})
+	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{localTrack})
 
 	closePairNow(t, pcOffer, pcAnswer)
 }
 
 // Issue #346, don't start the SCTP Subsystem if the RemoteDescription doesn't contain one
-// Before we would always start it, and re-negotiations would fail because SCTP was in flight
+// Before we would always start it, and re-negotiations would fail because SCTP was in flight.
 func TestPeerConnection_Renegotiation_NoApplication(t *testing.T) {
 	signalPairExcludeDataChannel := func(pcOffer, pcAnswer *PeerConnection) {
 		offer, err := pcOffer.CreateOffer(nil)
@@ -743,9 +713,7 @@ func TestPeerConnection_Renegotiation_NoApplication(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	pcOfferConnected, pcOfferConnectedCancel := context.WithCancel(context.Background())
 	pcOffer.OnICEConnectionStateChange(func(i ICEConnectionState) {
@@ -847,7 +815,7 @@ func TestAddDataChannelDuringRenegotiation(t *testing.T) {
 	closePairNow(t, pcOffer, pcAnswer)
 }
 
-// Assert that CreateDataChannel fires OnNegotiationNeeded
+// Assert that CreateDataChannel fires OnNegotiationNeeded.
 func TestNegotiationCreateDataChannel(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -868,9 +836,8 @@ func TestNegotiationCreateDataChannel(t *testing.T) {
 	})
 
 	// Create DataChannel, wait until OnNegotiationNeeded is fired
-	if _, err = pc.CreateDataChannel("testChannel", nil); err != nil {
-		t.Error(err.Error())
-	}
+	_, err = pc.CreateDataChannel("testChannel", nil)
+	assert.NoError(t, err)
 
 	// Wait until OnNegotiationNeeded is fired
 	wg.Wait()
@@ -950,7 +917,7 @@ func TestNegotiationNeededStressOneSided(t *testing.T) {
 		}
 	})
 
-	for i := 0; i < expectedTrackCount; i++ {
+	for range expectedTrackCount {
 		track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
 		assert.NoError(t, err)
 
@@ -963,7 +930,7 @@ func TestNegotiationNeededStressOneSided(t *testing.T) {
 }
 
 // TestPeerConnection_Renegotiation_DisableTrack asserts that if a remote track is set inactive
-// that locally it goes inactive as well
+// that locally it goes inactive as well.
 func TestPeerConnection_Renegotiation_DisableTrack(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -1006,6 +973,39 @@ func TestPeerConnection_Renegotiation_DisableTrack(t *testing.T) {
 	closePairNow(t, pcOffer, pcAnswer)
 }
 
+func TestPeerConnection_Renegotiation_PayloadTypesCommitWithAnswer(t *testing.T) {
+	lim := test.TimeOut(15 * time.Second)
+	defer lim.Stop()
+
+	pcOffer, pcAnswer, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, pcOffer, pcAnswer)
+
+	transceiver, err := pcOffer.AddTransceiverFromKind(RTPCodecTypeVideo)
+	require.NoError(t, err)
+	require.NoError(t, signalPair(pcOffer, pcAnswer))
+
+	const vp8PayloadType, vp9PayloadType = 96, 98
+	receiver := pcAnswer.GetReceivers()[0]
+	require.True(t, receiver.acceptsPayloadType(vp8PayloadType))
+	vp9 := findCodecByPayload(transceiver.getCodecs(), vp9PayloadType)
+	require.NotNil(t, vp9)
+	require.NoError(t, transceiver.SetCodecPreferences([]RTPCodecParameters{*vp9}))
+
+	offer, err := pcOffer.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, pcOffer.SetLocalDescription(offer))
+	require.NoError(t, pcAnswer.SetRemoteDescription(offer))
+	assert.True(t, receiver.acceptsPayloadType(vp8PayloadType))
+
+	answer, err := pcAnswer.CreateAnswer(nil)
+	require.NoError(t, err)
+	require.NoError(t, pcAnswer.SetLocalDescription(answer))
+	assert.False(t, receiver.acceptsPayloadType(vp8PayloadType))
+	assert.True(t, receiver.acceptsPayloadType(vp9PayloadType))
+	require.NoError(t, pcOffer.SetRemoteDescription(answer))
+}
+
 func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -1020,6 +1020,7 @@ func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 		for _, rid := range rids {
 			sessionDescription += "a=" + sdpAttributeRid + ":" + rid + " send\r\n"
 		}
+
 		return sessionDescription + "a=simulcast:send " + strings.Join(rids, ";") + "\r\n"
 	}
 
@@ -1046,7 +1047,7 @@ func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 			for ssrc, rid := range rids {
 				header := &rtp.Header{
 					Version:        2,
-					SSRC:           uint32(ssrc + 1),
+					SSRC:           uint32(ssrc + 1), //nolint:gosec // G115
 					SequenceNumber: sequenceNumber,
 					PayloadType:    96,
 				}
@@ -1060,14 +1061,13 @@ func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 	}
 
 	assertTracksClosed := func(t *testing.T) {
+		t.Helper()
+
 		trackMapLock.Lock()
 		defer trackMapLock.Unlock()
 
 		for _, track := range trackMap {
-			_, _, err := track.ReadRTP() // Ignore first Read, this is our peeked data
-			assert.Nil(t, err)
-
-			_, _, err = track.ReadRTP()
+			_, _, err := track.ReadRTP()
 			assert.Equal(t, err, io.EOF)
 		}
 	}
@@ -1080,12 +1080,7 @@ func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 		vp8Writer, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2")
 		assert.NoError(t, err)
 
-		rtpTransceiver, err := pcOffer.AddTransceiverFromTrack(
-			vp8Writer,
-			RTPTransceiverInit{
-				Direction: RTPTransceiverDirectionSendonly,
-			},
-		)
+		rtpTransceiver, err := pcOffer.AddTransceiverFromTrack(vp8Writer, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendonly})
 		assert.NoError(t, err)
 
 		assert.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sessionDescription string) string {
@@ -1098,6 +1093,7 @@ func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 		assert.NoError(t, pcOffer.RemoveTrack(rtpTransceiver.Sender()))
 		assert.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sessionDescription string) string {
 			sessionDescription = strings.SplitAfter(sessionDescription, "a=end-of-candidates\r\n")[0]
+
 			return sessionDescription
 		}))
 
@@ -1113,12 +1109,7 @@ func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 		vp8Writer, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2")
 		assert.NoError(t, err)
 
-		_, err = pcOffer.AddTransceiverFromTrack(
-			vp8Writer,
-			RTPTransceiverInit{
-				Direction: RTPTransceiverDirectionSendonly,
-			},
-		)
+		_, err = pcOffer.AddTransceiverFromTrack(vp8Writer, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendonly})
 		assert.NoError(t, err)
 
 		assert.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sessionDescription string) string {
@@ -1140,12 +1131,76 @@ func TestPeerConnection_Renegotiation_Simulcast(t *testing.T) {
 
 				sessionDescription += l + "\n"
 			}
+
 			return signalWithRids(sessionDescription, newRids)
 		}))
 
 		assertTracksClosed(t)
 		closePairNow(t, pcOffer, pcAnswer)
 	})
+}
+
+func TestPeerConnection_RejectedVideoLeavesAudioUsable(t *testing.T) {
+	lim := test.TimeOut(15 * time.Second)
+	defer lim.Stop()
+
+	audioCodec := RTPCodecCapability{MimeType: MimeTypeOpus, ClockRate: 48000, Channels: 2}
+	newPeer := func(videoMimeType string) *PeerConnection {
+		mediaEngine := &MediaEngine{}
+		require.NoError(t, mediaEngine.RegisterCodec(
+			RTPCodecParameters{RTPCodecCapability: audioCodec, PayloadType: 111}, RTPCodecTypeAudio,
+		))
+		require.NoError(t, mediaEngine.RegisterCodec(RTPCodecParameters{
+			RTPCodecCapability: RTPCodecCapability{MimeType: videoMimeType, ClockRate: 90000},
+			PayloadType:        96,
+		}, RTPCodecTypeVideo))
+		peer, err := NewAPI(WithMediaEngine(mediaEngine)).NewPeerConnection(Configuration{})
+		require.NoError(t, err)
+
+		return peer
+	}
+	offerer, answerer := newPeer(MimeTypeVP9), newPeer(MimeTypeVP8)
+	defer closePairNow(t, offerer, answerer)
+
+	recvOnly := RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly}
+	_, err := offerer.AddTransceiverFromKind(RTPCodecTypeAudio, recvOnly)
+	require.NoError(t, err)
+	videoReceiver, err := offerer.AddTransceiverFromKind(RTPCodecTypeVideo, recvOnly)
+	require.NoError(t, err)
+
+	audioTrack, err := NewTrackLocalStaticRTP(audioCodec, "audio", "stream")
+	require.NoError(t, err)
+	videoTrack, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "stream")
+	require.NoError(t, err)
+	sendOnly := RTPTransceiverInit{Direction: RTPTransceiverDirectionSendonly}
+	_, err = answerer.AddTransceiverFromTrack(audioTrack, sendOnly)
+	require.NoError(t, err)
+	videoSender, err := answerer.AddTransceiverFromTrack(videoTrack, sendOnly)
+	require.NoError(t, err)
+
+	incoming := make(chan *TrackRemote, 1)
+	offerer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) { incoming <- track })
+	connected := untilConnectionState(PeerConnectionStateConnected, offerer, answerer)
+	require.NoError(t, signalPair(offerer, answerer))
+	assert.Contains(t, answerer.LocalDescription().SDP, "m=video 0 ")
+	assert.Contains(t, answerer.LocalDescription().SDP, "a=inactive")
+	assert.False(t, videoSender.Sender().hasSent())
+	<-connected
+	offerer.ops.Done()
+
+	payload := []byte{0xf8, 0xff, 0xfe}
+	require.NoError(t, audioTrack.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2}, Payload: payload}))
+	track := <-incoming
+	pkt, _, err := track.ReadRTP()
+	require.NoError(t, err)
+	assert.Equal(t, payload, pkt.Payload)
+
+	laterTrack, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP9}, "video", "stream")
+	require.NoError(t, err)
+	sender, err := offerer.AddTrack(laterTrack)
+	require.NoError(t, err)
+	assert.Same(t, sender, videoReceiver.Sender())
+	assert.Len(t, offerer.GetTransceivers(), 2)
 }
 
 func TestPeerConnection_Regegotiation_ReuseTransceiver(t *testing.T) {
@@ -1156,9 +1211,7 @@ func TestPeerConnection_Regegotiation_ReuseTransceiver(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	vp8Track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "foo", "bar")
 	assert.NoError(t, err)
@@ -1167,7 +1220,7 @@ func TestPeerConnection_Regegotiation_ReuseTransceiver(t *testing.T) {
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
 	peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
-	peerConnectionConnected.Wait()
+	<-peerConnectionConnected
 
 	assert.Equal(t, len(pcOffer.GetTransceivers()), 1)
 	assert.Equal(t, pcOffer.GetTransceivers()[0].getCurrentDirection(), RTPTransceiverDirectionSendonly)
@@ -1196,7 +1249,7 @@ func TestPeerConnection_Regegotiation_ReuseTransceiver(t *testing.T) {
 	})
 
 	ssrcReuse := sender.GetParameters().Encodings[0].SSRC
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		assert.NoError(t, vp8Track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2}, Payload: []byte{0, 1, 2, 3, 4, 5}}))
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -1218,7 +1271,7 @@ func TestPeerConnection_Regegotiation_ReuseTransceiver(t *testing.T) {
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 	assert.True(t, sender3.rtpTransceiver == pcOffer.GetTransceivers()[2])
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		assert.NoError(t, vp8Track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2}, Payload: []byte{0, 1, 2, 3, 4, 5}}))
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -1280,9 +1333,7 @@ func TestPeerConnection_Regegotiation_AnswerAddsTrack(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	tracksCh := make(chan *TrackRemote)
 	pcOffer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
@@ -1298,15 +1349,11 @@ func TestPeerConnection_Regegotiation_AnswerAddsTrack(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
-	_, err = pcOffer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionRecvonly,
-	})
+	_, err = pcOffer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
-	_, err = pcAnswer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionSendonly,
-	})
+	_, err = pcAnswer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendonly})
 	assert.NoError(t, err)
 
 	assert.NoError(t, err)
@@ -1316,7 +1363,7 @@ func TestPeerConnection_Regegotiation_AnswerAddsTrack(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	go sendVideoUntilDone(ctx.Done(), t, []*TrackLocalStaticSample{vp8Track})
+	go sendVideoUntilDone(t, ctx.Done(), []*TrackLocalStaticSample{vp8Track})
 
 	<-tracksCh
 	cancel()
@@ -1332,22 +1379,15 @@ func TestNegotiationNeededWithRecvonlyTrack(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
 	pcAnswer.OnNegotiationNeeded(wg.Done)
 
 	_, err = pcOffer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := signalPair(pcOffer, pcAnswer); err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
+	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
 	onDataChannel, onDataChannelCancel := context.WithCancel(context.Background())
 	pcAnswer.OnDataChannel(func(*DataChannel) {
@@ -1383,4 +1423,60 @@ func TestNegotiationNotNeededAfterReplaceTrackNil(t *testing.T) {
 
 	assert.NoError(t, pcOffer.Close())
 	assert.NoError(t, pcAnswer.Close())
+}
+
+// Answers must retain the negotiated DTLS role when the offerer changes,
+// including when an ICE restart reuses the DTLS association.
+func TestPeerConnection_Renegotiation_DTLSRole(t *testing.T) {
+	for _, role := range []DTLSRole{DTLSRoleAuto, DTLSRoleClient, DTLSRoleServer} {
+		t.Run(role.String(), func(t *testing.T) {
+			lim := test.TimeOut(30 * time.Second)
+			defer lim.Stop()
+			report := test.CheckRoutines(t)
+			defer report()
+
+			settings := SettingEngine{}
+			answerRole := defaultDtlsRoleAnswer
+			if role != DTLSRoleAuto {
+				require.NoError(t, settings.SetAnsweringDTLSRole(role))
+				answerRole = role
+			}
+			api := NewAPI(WithSettingEngine(settings))
+			first, err := api.NewPeerConnection(Configuration{})
+			require.NoError(t, err)
+			second, err := api.NewPeerConnection(Configuration{})
+			require.NoError(t, err)
+			defer closePairNow(t, first, second)
+			connected := untilConnectionState(PeerConnectionStateConnected, first, second)
+			require.NoError(t, signalPair(first, second))
+			<-connected
+
+			firstRole := DTLSRoleClient
+			if answerRole == DTLSRoleClient {
+				firstRole = DTLSRoleServer
+			}
+			for _, restart := range []bool{false, true} {
+				for _, pair := range [][2]*PeerConnection{{second, first}, {first, second}} {
+					offerer, answerer := pair[0], pair[1]
+					offer, offerErr := offerer.CreateOffer(&OfferOptions{ICERestart: restart})
+					require.NoError(t, offerErr)
+					gathered := GatheringCompletePromise(offerer)
+					require.NoError(t, offerer.SetLocalDescription(offer))
+					<-gathered
+					require.NoError(t, answerer.SetRemoteDescription(*offerer.LocalDescription()))
+					answer, answerErr := answerer.CreateAnswer(nil)
+					require.NoError(t, answerErr)
+					want := answerRole
+					if answerer == first {
+						want = firstRole
+					}
+					require.Equal(t, want, dtlsRoleFromSDP(answer.parsed))
+					gathered = GatheringCompletePromise(answerer)
+					require.NoError(t, answerer.SetLocalDescription(answer))
+					<-gathered
+					require.NoError(t, offerer.SetRemoteDescription(*answerer.LocalDescription()))
+				}
+			}
+		})
+	}
 }

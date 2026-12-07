@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package rtpdump
@@ -8,30 +8,19 @@ import (
 	"errors"
 	"io"
 	"net"
-	"reflect"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestWriter(t *testing.T) {
 	buf := bytes.NewBuffer(nil)
 
-	writer, err := NewWriter(buf, Header{
-		Start:  time.Unix(9, 0),
-		Source: net.IPv4(2, 2, 2, 2),
-		Port:   2222,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	writer, err := NewWriter(buf, Header{Start: time.Unix(9, 0), Source: net.IPv4(2, 2, 2, 2), Port: 2222})
+	assert.NoError(t, err)
 
-	if err := writer.WritePacket(Packet{
-		Offset:  time.Millisecond,
-		IsRTCP:  false,
-		Payload: []byte{9},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, writer.WritePacket(Packet{Offset: time.Millisecond, IsRTCP: false, Payload: []byte{9}}))
 
 	expected := append(
 		[]byte("#!rtpplay1.0 2.2.2.2/2222\n"),
@@ -46,9 +35,7 @@ func TestWriter(t *testing.T) {
 		0x09,
 	)
 
-	if got, want := buf.Bytes(), expected; !reflect.DeepEqual(got, want) {
-		t.Fatalf("wrote %v, want %v", got, want)
-	}
+	assert.Equal(t, expected, buf.Bytes())
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -73,24 +60,16 @@ func TestRoundTrip(t *testing.T) {
 	}
 
 	writer, err := NewWriter(buf, hdr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	for _, pkt := range packets {
-		if err = writer.WritePacket(pkt); err != nil {
-			t.Fatal(err)
-		}
+		assert.NoError(t, writer.WritePacket(pkt))
 	}
 
 	reader, hdr2, err := NewReader(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
-	if got, want := hdr2, hdr; !reflect.DeepEqual(got, want) {
-		t.Fatalf("round trip: header=%v, want %v", got, want)
-	}
+	assert.Equal(t, hdr, hdr2, "round trip: header")
 
 	var packets2 []Packet
 	for {
@@ -98,14 +77,9 @@ func TestRoundTrip(t *testing.T) {
 		if errors.Is(err, io.EOF) {
 			break
 		}
-		if err != nil {
-			t.Fatal(err)
-		}
-
+		assert.NoError(t, err)
 		packets2 = append(packets2, pkt)
 	}
 
-	if got, want := packets2, packets; !reflect.DeepEqual(got, want) {
-		t.Fatalf("round trip: packets=%v, want %v", got, want)
-	}
+	assert.Equal(t, packets, packets2, "round trip: packets")
 }

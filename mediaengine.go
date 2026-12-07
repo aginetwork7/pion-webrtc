@@ -1,13 +1,14 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,42 +18,6 @@ import (
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4/internal/fmtp"
-)
-
-const (
-	// MimeTypeH264 H264 MIME type.
-	// Note: Matching should be case insensitive.
-	MimeTypeH264 = "video/H264"
-	// MimeTypeH265 H265 MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypeH265 = "video/H265"
-	// MimeTypeOpus Opus MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypeOpus = "audio/opus"
-	// MimeTypeVP8 VP8 MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypeVP8 = "video/VP8"
-	// MimeTypeVP9 VP9 MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypeVP9 = "video/VP9"
-	// MimeTypeAV1 AV1 MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypeAV1 = "video/AV1"
-	// MimeTypeG722 G722 MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypeG722 = "audio/G722"
-	// MimeTypePCMU PCMU MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypePCMU = "audio/PCMU"
-	// MimeTypePCMA PCMA MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypePCMA = "audio/PCMA"
-	// MimeTypeRTX RTX MIME type
-	// Note: Matching should be case insensitive.
-	MimeTypeRTX = "video/rtx"
-	// MimeTypeFlexFEC FEC MIME Type
-	// Note: Matching should be case insensitive.
-	MimeTypeFlexFEC = "video/flexfec"
 )
 
 type mediaEngineHeaderExtension struct {
@@ -68,14 +33,35 @@ type mediaEngineHeaderExtension struct {
 type MediaEngine struct {
 	// If we have attempted to negotiate a codec type yet.
 	negotiatedVideo, negotiatedAudio bool
+	negotiateMultiCodecs             bool
 
 	videoCodecs, audioCodecs                     []RTPCodecParameters
 	negotiatedVideoCodecs, negotiatedAudioCodecs []RTPCodecParameters
+	// Parsed SDPFmtpLine of the negotiated codec at the same index. The lines come
+	// from the remote description and are not bounded in length, so they are parsed
+	// once when the codec is stored instead of on every codec search.
+	negotiatedVideoFMTPs, negotiatedAudioFMTPs []fmtp.FMTP
 
 	headerExtensions           []mediaEngineHeaderExtension
 	negotiatedHeaderExtensions map[int]mediaEngineHeaderExtension
 
 	mu sync.RWMutex
+}
+
+// setMultiCodecNegotiation enables or disables the negotiation of multiple codecs.
+func (m *MediaEngine) setMultiCodecNegotiation(negotiateMultiCodecs bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.negotiateMultiCodecs = negotiateMultiCodecs
+}
+
+// multiCodecNegotiation returns the current state of the negotiation of multiple codecs.
+func (m *MediaEngine) multiCodecNegotiation() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return m.negotiateMultiCodecs
 }
 
 // RegisterDefaultCodecs registers the default codecs supported by Pion WebRTC.
@@ -117,8 +103,12 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 		},
 
 		{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeH264, 90000, 0, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f", videoRTCPFeedback},
-			PayloadType:        102,
+			RTPCodecCapability: RTPCodecCapability{
+				MimeTypeH264, 90000, 0,
+				"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+				videoRTCPFeedback,
+			},
+			PayloadType: 102,
 		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=102", nil},
@@ -126,8 +116,12 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 		},
 
 		{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeH264, 90000, 0, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f", videoRTCPFeedback},
-			PayloadType:        104,
+			RTPCodecCapability: RTPCodecCapability{
+				MimeTypeH264, 90000, 0,
+				"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+				videoRTCPFeedback,
+			},
+			PayloadType: 104,
 		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=104", nil},
@@ -135,8 +129,12 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 		},
 
 		{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeH264, 90000, 0, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", videoRTCPFeedback},
-			PayloadType:        106,
+			RTPCodecCapability: RTPCodecCapability{
+				MimeTypeH264, 90000, 0,
+				"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+				videoRTCPFeedback,
+			},
+			PayloadType: 106,
 		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=106", nil},
@@ -144,8 +142,12 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 		},
 
 		{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeH264, 90000, 0, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f", videoRTCPFeedback},
-			PayloadType:        108,
+			RTPCodecCapability: RTPCodecCapability{
+				MimeTypeH264, 90000, 0,
+				"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+				videoRTCPFeedback,
+			},
+			PayloadType: 108,
 		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=108", nil},
@@ -153,8 +155,12 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 		},
 
 		{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeH264, 90000, 0, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f", videoRTCPFeedback},
-			PayloadType:        127,
+			RTPCodecCapability: RTPCodecCapability{
+				MimeTypeH264, 90000, 0,
+				"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
+				videoRTCPFeedback,
+			},
+			PayloadType: 127,
 		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=127", nil},
@@ -162,14 +168,30 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 		},
 
 		{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeH264, 90000, 0, "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f", videoRTCPFeedback},
-			PayloadType:        39,
+			RTPCodecCapability: RTPCodecCapability{
+				MimeTypeH264,
+				90000, 0,
+				"level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=4d001f",
+				videoRTCPFeedback,
+			},
+			PayloadType: 39,
 		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=39", nil},
 			PayloadType:        40,
 		},
-
+		{
+			RTPCodecCapability: RTPCodecCapability{
+				MimeType:     MimeTypeH265,
+				ClockRate:    90000,
+				RTCPFeedback: videoRTCPFeedback,
+			},
+			PayloadType: 116,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=116", nil},
+			PayloadType:        117,
+		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeAV1, 90000, 0, "", videoRTCPFeedback},
 			PayloadType:        45,
@@ -198,8 +220,12 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 		},
 
 		{
-			RTPCodecCapability: RTPCodecCapability{MimeTypeH264, 90000, 0, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f", videoRTCPFeedback},
-			PayloadType:        112,
+			RTPCodecCapability: RTPCodecCapability{
+				MimeTypeH264, 90000, 0,
+				"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f",
+				videoRTCPFeedback,
+			},
+			PayloadType: 112,
 		},
 		{
 			RTPCodecCapability: RTPCodecCapability{MimeTypeRTX, 90000, 0, "apt=112", nil},
@@ -214,38 +240,52 @@ func (m *MediaEngine) RegisterDefaultCodecs() error {
 	return nil
 }
 
-// addCodec will append codec if it not exists
-func (m *MediaEngine) addCodec(codecs []RTPCodecParameters, codec RTPCodecParameters) []RTPCodecParameters {
+// addCodec will append codec if it not exists.
+func (m *MediaEngine) addCodec(codecs []RTPCodecParameters, codec RTPCodecParameters) ([]RTPCodecParameters, error) {
 	for _, c := range codecs {
-		if c.MimeType == codec.MimeType && c.PayloadType == codec.PayloadType {
-			return codecs
+		if c.PayloadType == codec.PayloadType {
+			if strings.EqualFold(c.MimeType, codec.MimeType) &&
+				fmtp.ClockRateEqual(c.MimeType, c.ClockRate, codec.ClockRate) &&
+				fmtp.ChannelsEqual(c.MimeType, c.Channels, codec.Channels) {
+				return codecs, nil
+			}
+
+			return codecs, ErrCodecAlreadyRegistered
 		}
 	}
-	return append(codecs, codec)
+
+	return append(codecs, codec), nil
 }
 
 // RegisterCodec adds codec to the MediaEngine
 // These are the list of codecs supported by this PeerConnection.
-// RegisterCodec is not safe for concurrent use.
 func (m *MediaEngine) RegisterCodec(codec RTPCodecParameters, typ RTPCodecType) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	var err error
 	codec.statsID = fmt.Sprintf("RTPCodec-%d", time.Now().UnixNano())
 	switch typ {
 	case RTPCodecTypeAudio:
-		m.audioCodecs = m.addCodec(m.audioCodecs, codec)
+		m.audioCodecs, err = m.addCodec(m.audioCodecs, codec)
 	case RTPCodecTypeVideo:
-		m.videoCodecs = m.addCodec(m.videoCodecs, codec)
+		m.videoCodecs, err = m.addCodec(m.videoCodecs, codec)
 	default:
 		return ErrUnknownType
 	}
-	return nil
+
+	return err
 }
 
 // RegisterHeaderExtension adds a header extension to the MediaEngine
-// To determine the negotiated value use `GetHeaderExtensionID` after signaling is complete
-func (m *MediaEngine) RegisterHeaderExtension(extension RTPHeaderExtensionCapability, typ RTPCodecType, allowedDirections ...RTPTransceiverDirection) error {
+// To determine the negotiated value use `GetHeaderExtensionID` after signaling is complete.
+//
+//nolint:cyclop
+func (m *MediaEngine) RegisterHeaderExtension(
+	extension RTPHeaderExtensionCapability,
+	typ RTPCodecType,
+	allowedDirections ...RTPTransceiverDirection,
+) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -292,22 +332,37 @@ func (m *MediaEngine) RegisterFeedback(feedback RTCPFeedback, typ RTPCodecType) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if typ == RTPCodecTypeVideo {
+	addUniqueFeedback := func(existing []RTCPFeedback) []RTCPFeedback {
+		for _, f := range existing {
+			if strings.EqualFold(f.Type, feedback.Type) && strings.EqualFold(f.Parameter, feedback.Parameter) {
+				return existing
+			}
+		}
+
+		return append(existing, feedback)
+	}
+
+	switch typ {
+	case RTPCodecTypeVideo:
 		for i, v := range m.videoCodecs {
-			v.RTCPFeedback = append(v.RTCPFeedback, feedback)
+			v.RTCPFeedback = addUniqueFeedback(v.RTCPFeedback)
 			m.videoCodecs[i] = v
 		}
-	} else if typ == RTPCodecTypeAudio {
+	case RTPCodecTypeAudio:
 		for i, v := range m.audioCodecs {
-			v.RTCPFeedback = append(v.RTCPFeedback, feedback)
+			v.RTCPFeedback = addUniqueFeedback(v.RTCPFeedback)
 			m.audioCodecs[i] = v
 		}
+	default:
 	}
 }
 
 // getHeaderExtensionID returns the negotiated ID for a header extension.
-// If the Header Extension isn't enabled ok will be false
-func (m *MediaEngine) getHeaderExtensionID(extension RTPHeaderExtensionCapability) (val int, audioNegotiated, videoNegotiated bool) {
+// If the Header Extension isn't enabled ok will be false.
+func (m *MediaEngine) getHeaderExtensionID(extension RTPHeaderExtensionCapability) (
+	val int,
+	audioNegotiated, videoNegotiated bool,
+) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -325,7 +380,7 @@ func (m *MediaEngine) getHeaderExtensionID(extension RTPHeaderExtensionCapabilit
 }
 
 // copy copies any user modifiable state of the MediaEngine
-// all internal state is reset
+// all internal state is reset.
 func (m *MediaEngine) copy() *MediaEngine {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -337,6 +392,7 @@ func (m *MediaEngine) copy() *MediaEngine {
 	if len(m.headerExtensions) > 0 {
 		cloned.negotiatedHeaderExtensions = map[int]mediaEngineHeaderExtension{}
 	}
+
 	return cloned
 }
 
@@ -346,6 +402,7 @@ func findCodecByPayload(codecs []RTPCodecParameters, payloadType PayloadType) *R
 			return &codec
 		}
 	}
+
 	return nil
 }
 
@@ -393,7 +450,7 @@ func (m *MediaEngine) collectStats(collector *statsReportCollector) {
 				PayloadType: codec.PayloadType,
 				MimeType:    codec.MimeType,
 				ClockRate:   codec.ClockRate,
-				Channels:    uint8(codec.Channels),
+				Channels:    uint8(codec.Channels), //nolint:gosec // G115
 				SDPFmtpLine: codec.SDPFmtpLine,
 			}
 
@@ -405,15 +462,26 @@ func (m *MediaEngine) collectStats(collector *statsReportCollector) {
 	statsLoop(m.audioCodecs)
 }
 
-// Look up a codec and enable if it exists
-func (m *MediaEngine) matchRemoteCodec(remoteCodec RTPCodecParameters, typ RTPCodecType, exactMatches, partialMatches []RTPCodecParameters) (RTPCodecParameters, codecMatchType, error) {
+// Look up a codec and enable if it exists.
+//
+//nolint:cyclop
+func (m *MediaEngine) matchRemoteCodec(
+	remoteCodec RTPCodecParameters,
+	typ RTPCodecType,
+	exactMatches, partialMatches []RTPCodecParameters,
+) (RTPCodecParameters, codecMatchType, error) {
 	codecs := m.videoCodecs
 	if typ == RTPCodecTypeAudio {
 		codecs = m.audioCodecs
 	}
 
-	remoteFmtp := fmtp.Parse(remoteCodec.RTPCodecCapability.MimeType, remoteCodec.RTPCodecCapability.SDPFmtpLine)
-	if apt, hasApt := remoteFmtp.Parameter("apt"); hasApt {
+	remoteFmtp := fmtp.Parse(
+		remoteCodec.RTPCodecCapability.MimeType,
+		remoteCodec.RTPCodecCapability.ClockRate,
+		remoteCodec.RTPCodecCapability.Channels,
+		remoteCodec.RTPCodecCapability.SDPFmtpLine)
+
+	if apt, hasApt := remoteFmtp.Parameter("apt"); hasApt { //nolint:nestif
 		payloadType, err := strconv.ParseUint(apt, 10, 8)
 		if err != nil {
 			return RTPCodecParameters{}, codecMatchNone, err
@@ -425,6 +493,7 @@ func (m *MediaEngine) matchRemoteCodec(remoteCodec RTPCodecParameters, typ RTPCo
 			if codec.PayloadType == PayloadType(payloadType) {
 				aptMatch = codecMatchExact
 				aptCodec = codec
+
 				break
 			}
 		}
@@ -434,6 +503,7 @@ func (m *MediaEngine) matchRemoteCodec(remoteCodec RTPCodecParameters, typ RTPCo
 				if codec.PayloadType == PayloadType(payloadType) {
 					aptMatch = codecMatchPartial
 					aptCodec = codec
+
 					break
 				}
 			}
@@ -446,22 +516,29 @@ func (m *MediaEngine) matchRemoteCodec(remoteCodec RTPCodecParameters, typ RTPCo
 		// replace the apt value with the original codec's payload type
 		toMatchCodec := remoteCodec
 		if aptMatched, mt := codecParametersFuzzySearch(aptCodec, codecs); mt == aptMatch {
-			toMatchCodec.SDPFmtpLine = strings.Replace(toMatchCodec.SDPFmtpLine, fmt.Sprintf("apt=%d", payloadType), fmt.Sprintf("apt=%d", aptMatched.PayloadType), 1)
+			toMatchCodec.SDPFmtpLine = strings.Replace(
+				toMatchCodec.SDPFmtpLine,
+				fmt.Sprintf("apt=%d", payloadType),
+				fmt.Sprintf("apt=%d", aptMatched.PayloadType),
+				1,
+			)
 		}
 
-		// if apt's media codec is partial match, then apt codec must be partial match too
+		// if apt's media codec is partial match, then apt codec must be partial match too.
 		localCodec, matchType := codecParametersFuzzySearch(toMatchCodec, codecs)
 		if matchType == codecMatchExact && aptMatch == codecMatchPartial {
 			matchType = codecMatchPartial
 		}
+
 		return localCodec, matchType, nil
 	}
 
 	localCodec, matchType := codecParametersFuzzySearch(remoteCodec, codecs)
+
 	return localCodec, matchType, nil
 }
 
-// Update header extensions from a remote media section
+// Update header extensions from a remote media section.
 func (m *MediaEngine) updateHeaderExtensionFromMediaSection(media *sdp.MediaDescription) error {
 	var typ RTPCodecType
 	switch {
@@ -482,10 +559,11 @@ func (m *MediaEngine) updateHeaderExtensionFromMediaSection(media *sdp.MediaDesc
 			return err
 		}
 	}
+
 	return nil
 }
 
-// Look up a header extension and enable if it exists
+// Look up a header extension and enable if it exists.
 func (m *MediaEngine) updateHeaderExtension(id int, extension string, typ RTPCodecType) error {
 	if m.negotiatedHeaderExtensions == nil {
 		return nil
@@ -493,36 +571,80 @@ func (m *MediaEngine) updateHeaderExtension(id int, extension string, typ RTPCod
 
 	for _, localExtension := range m.headerExtensions {
 		if localExtension.uri == extension {
-			h := mediaEngineHeaderExtension{uri: extension, allowedDirections: localExtension.allowedDirections}
+			headerExtension := mediaEngineHeaderExtension{uri: extension, allowedDirections: localExtension.allowedDirections}
 			if existingValue, ok := m.negotiatedHeaderExtensions[id]; ok {
-				h = existingValue
+				headerExtension = existingValue
 			}
 
 			switch {
 			case localExtension.isAudio && typ == RTPCodecTypeAudio:
-				h.isAudio = true
+				headerExtension.isAudio = true
 			case localExtension.isVideo && typ == RTPCodecTypeVideo:
-				h.isVideo = true
+				headerExtension.isVideo = true
 			}
 
-			m.negotiatedHeaderExtensions[id] = h
+			m.negotiatedHeaderExtensions[id] = headerExtension
+			m.releaseOtherHeaderExtensionIDs(id, headerExtension.uri, typ)
 		}
 	}
+
 	return nil
 }
 
-func (m *MediaEngine) pushCodecs(codecs []RTPCodecParameters, typ RTPCodecType) {
-	for _, codec := range codecs {
+// A header extension is negotiated under one ID per kind. The IDs are picked by the remote, so when
+// it moves an extension to another ID the previous one is released instead of staying negotiated
+// forever and being listed next to the new one.
+func (m *MediaEngine) releaseOtherHeaderExtensionIDs(id int, uri string, typ RTPCodecType) {
+	for otherID, other := range m.negotiatedHeaderExtensions {
+		if otherID == id || other.uri != uri {
+			continue
+		}
+
 		if typ == RTPCodecTypeAudio {
-			m.negotiatedAudioCodecs = m.addCodec(m.negotiatedAudioCodecs, codec)
+			other.isAudio = false
 		} else if typ == RTPCodecTypeVideo {
-			m.negotiatedVideoCodecs = m.addCodec(m.negotiatedVideoCodecs, codec)
+			other.isVideo = false
+		}
+
+		if other.isAudio || other.isVideo {
+			m.negotiatedHeaderExtensions[otherID] = other
+		} else {
+			delete(m.negotiatedHeaderExtensions, otherID)
 		}
 	}
 }
 
-// Update the MediaEngine from a remote description
-func (m *MediaEngine) updateFromRemoteDescription(desc sdp.SessionDescription) error {
+func (m *MediaEngine) pushCodecs(codecs []RTPCodecParameters, typ RTPCodecType) error {
+	var joinedErr error
+	for _, codec := range codecs {
+		var err error
+		if typ == RTPCodecTypeAudio {
+			m.negotiatedAudioCodecs, err = m.addCodec(m.negotiatedAudioCodecs, codec)
+		} else if typ == RTPCodecTypeVideo {
+			m.negotiatedVideoCodecs, err = m.addCodec(m.negotiatedVideoCodecs, codec)
+		}
+		if err != nil {
+			joinedErr = errors.Join(joinedErr, err)
+		}
+	}
+
+	// addCodec only ever appends, so the codecs added above are the tail of the list
+	// that has no parsed fmtp yet.
+	if typ == RTPCodecTypeAudio {
+		m.negotiatedAudioFMTPs = append(
+			m.negotiatedAudioFMTPs, parseCodecFMTPs(m.negotiatedAudioCodecs[len(m.negotiatedAudioFMTPs):])...,
+		)
+	} else if typ == RTPCodecTypeVideo {
+		m.negotiatedVideoFMTPs = append(
+			m.negotiatedVideoFMTPs, parseCodecFMTPs(m.negotiatedVideoCodecs[len(m.negotiatedVideoFMTPs):])...,
+		)
+	}
+
+	return joinedErr
+}
+
+// Update the MediaEngine from a remote description.
+func (m *MediaEngine) updateFromRemoteDescription(desc sdp.SessionDescription) error { //nolint:cyclop
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -549,12 +671,32 @@ func (m *MediaEngine) updateFromRemoteDescription(desc sdp.SessionDescription) e
 			if err := m.updateHeaderExtensionFromMediaSection(media); err != nil {
 				return err
 			}
-			continue
+
+			if !m.negotiateMultiCodecs || (typ != RTPCodecTypeAudio && typ != RTPCodecTypeVideo) {
+				continue
+			}
 		}
 
 		codecs, err := codecsFromMediaDescription(media)
 		if err != nil {
 			return err
+		}
+
+		addIfNew := func(existingCodecs []RTPCodecParameters, codec RTPCodecParameters) []RTPCodecParameters {
+			found := false
+			for _, existingCodec := range existingCodecs {
+				if existingCodec.PayloadType == codec.PayloadType {
+					found = true
+
+					break
+				}
+			}
+
+			if !found {
+				existingCodecs = append(existingCodecs, codec)
+			}
+
+			return existingCodecs
 		}
 
 		exactMatches := make([]RTPCodecParameters, 0, len(codecs))
@@ -569,27 +711,46 @@ func (m *MediaEngine) updateFromRemoteDescription(desc sdp.SessionDescription) e
 			remoteCodec.RTCPFeedback = rtcpFeedbackIntersection(localCodec.RTCPFeedback, remoteCodec.RTCPFeedback)
 
 			if matchType == codecMatchExact {
-				exactMatches = append(exactMatches, remoteCodec)
+				exactMatches = addIfNew(exactMatches, remoteCodec)
 			} else if matchType == codecMatchPartial {
-				partialMatches = append(partialMatches, remoteCodec)
+				partialMatches = addIfNew(partialMatches, remoteCodec)
+			}
+		}
+		// second pass in case there were missed RTX codecs
+		for _, remoteCodec := range codecs {
+			localCodec, matchType, mErr := m.matchRemoteCodec(remoteCodec, typ, exactMatches, partialMatches)
+			if mErr != nil {
+				return mErr
+			}
+
+			remoteCodec.RTCPFeedback = rtcpFeedbackIntersection(localCodec.RTCPFeedback, remoteCodec.RTCPFeedback)
+
+			if matchType == codecMatchExact {
+				exactMatches = addIfNew(exactMatches, remoteCodec)
+			} else if matchType == codecMatchPartial {
+				partialMatches = addIfNew(partialMatches, remoteCodec)
 			}
 		}
 
 		// use exact matches when they exist, otherwise fall back to partial
 		switch {
 		case len(exactMatches) > 0:
-			m.pushCodecs(exactMatches, typ)
+			err = m.pushCodecs(exactMatches, typ)
 		case len(partialMatches) > 0:
-			m.pushCodecs(partialMatches, typ)
+			err = m.pushCodecs(partialMatches, typ)
 		default:
 			// no match, not negotiated
 			continue
+		}
+		if err != nil {
+			return err
 		}
 
 		if err := m.updateHeaderExtensionFromMediaSection(media); err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 
@@ -599,22 +760,47 @@ func (m *MediaEngine) getCodecsByKind(typ RTPCodecType) []RTPCodecParameters {
 
 	if typ == RTPCodecTypeVideo {
 		if m.negotiatedVideo {
-			return m.negotiatedVideoCodecs
+			return slices.Clone(m.negotiatedVideoCodecs)
 		}
 
-		return m.videoCodecs
+		return slices.Clone(m.videoCodecs)
 	} else if typ == RTPCodecTypeAudio {
 		if m.negotiatedAudio {
-			return m.negotiatedAudioCodecs
+			return slices.Clone(m.negotiatedAudioCodecs)
 		}
 
-		return m.audioCodecs
+		return slices.Clone(m.audioCodecs)
 	}
 
 	return nil
 }
 
-func (m *MediaEngine) getRTPParametersByKind(typ RTPCodecType, directions []RTPTransceiverDirection) RTPParameters { //nolint:gocognit
+// getCodecsAndFMTPsByKind is getCodecsByKind that also returns the parsed SDPFmtpLine
+// of each codec, for callers that search the list repeatedly. The returned slices are
+// owned by the MediaEngine and must not be modified.
+func (m *MediaEngine) getCodecsAndFMTPsByKind(typ RTPCodecType) ([]RTPCodecParameters, []fmtp.FMTP) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if typ == RTPCodecTypeVideo {
+		if m.negotiatedVideo {
+			return m.negotiatedVideoCodecs, m.negotiatedVideoFMTPs
+		}
+
+		return m.videoCodecs, parseCodecFMTPs(m.videoCodecs)
+	} else if typ == RTPCodecTypeAudio {
+		if m.negotiatedAudio {
+			return m.negotiatedAudioCodecs, m.negotiatedAudioFMTPs
+		}
+
+		return m.audioCodecs, parseCodecFMTPs(m.audioCodecs)
+	}
+
+	return nil, nil
+}
+
+//nolint:cyclop
+func (m *MediaEngine) getRTPParametersByKind(typ RTPCodecType, directions []RTPTransceiverDirection) RTPParameters {
 	headerExtensions := make([]RTPHeaderExtensionParameter, 0)
 
 	// perform before locking to prevent recursive RLocks
@@ -622,21 +808,24 @@ func (m *MediaEngine) getRTPParametersByKind(typ RTPCodecType, directions []RTPT
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.negotiatedVideo && typ == RTPCodecTypeVideo ||
-		m.negotiatedAudio && typ == RTPCodecTypeAudio {
+
+	//nolint:nestif
+	if (m.negotiatedVideo && typ == RTPCodecTypeVideo) || (m.negotiatedAudio && typ == RTPCodecTypeAudio) {
 		for id, e := range m.negotiatedHeaderExtensions {
-			if haveRTPTransceiverDirectionIntersection(e.allowedDirections, directions) && (e.isAudio && typ == RTPCodecTypeAudio || e.isVideo && typ == RTPCodecTypeVideo) {
+			if haveRTPTransceiverDirectionIntersection(e.allowedDirections, directions) &&
+				(e.isAudio && typ == RTPCodecTypeAudio || e.isVideo && typ == RTPCodecTypeVideo) {
 				headerExtensions = append(headerExtensions, RTPHeaderExtensionParameter{ID: id, URI: e.uri})
 			}
 		}
 	} else {
 		mediaHeaderExtensions := make(map[int]mediaEngineHeaderExtension)
-		for _, e := range m.headerExtensions {
+		for _, ext := range m.headerExtensions {
 			usingNegotiatedID := false
 			for id := range m.negotiatedHeaderExtensions {
-				if m.negotiatedHeaderExtensions[id].uri == e.uri {
+				if m.negotiatedHeaderExtensions[id].uri == ext.uri {
 					usingNegotiatedID = true
-					mediaHeaderExtensions[id] = e
+					mediaHeaderExtensions[id] = ext
+
 					break
 				}
 			}
@@ -647,7 +836,8 @@ func (m *MediaEngine) getRTPParametersByKind(typ RTPCodecType, directions []RTPT
 						idAvailable = false
 					}
 					if _, taken := m.negotiatedHeaderExtensions[id]; idAvailable && !taken {
-						mediaHeaderExtensions[id] = e
+						mediaHeaderExtensions[id] = ext
+
 						break
 					}
 				}
@@ -655,7 +845,8 @@ func (m *MediaEngine) getRTPParametersByKind(typ RTPCodecType, directions []RTPT
 		}
 
 		for id, e := range mediaHeaderExtensions {
-			if haveRTPTransceiverDirectionIntersection(e.allowedDirections, directions) && (e.isAudio && typ == RTPCodecTypeAudio || e.isVideo && typ == RTPCodecTypeVideo) {
+			if haveRTPTransceiverDirectionIntersection(e.allowedDirections, directions) &&
+				(e.isAudio && typ == RTPCodecTypeAudio || e.isVideo && typ == RTPCodecTypeVideo) {
 				headerExtensions = append(headerExtensions, RTPHeaderExtensionParameter{ID: id, URI: e.uri})
 			}
 		}
@@ -715,7 +906,7 @@ func payloaderForCodec(codec RTPCodecCapability) (rtp.Payloader, error) {
 
 func (m *MediaEngine) isRTXEnabled(typ RTPCodecType, directions []RTPTransceiverDirection) bool {
 	for _, p := range m.getRTPParametersByKind(typ, directions).Codecs {
-		if p.MimeType == MimeTypeRTX {
+		if strings.EqualFold(p.MimeType, MimeTypeRTX) {
 			return true
 		}
 	}
@@ -725,7 +916,7 @@ func (m *MediaEngine) isRTXEnabled(typ RTPCodecType, directions []RTPTransceiver
 
 func (m *MediaEngine) isFECEnabled(typ RTPCodecType, directions []RTPTransceiverDirection) bool {
 	for _, p := range m.getRTPParametersByKind(typ, directions).Codecs {
-		if strings.Contains(p.MimeType, MimeTypeFlexFEC) {
+		if strings.Contains(strings.ToLower(p.MimeType), MimeTypeFlexFEC) {
 			return true
 		}
 	}

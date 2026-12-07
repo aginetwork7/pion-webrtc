@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package fmtp
@@ -8,6 +8,10 @@ import (
 )
 
 func profileLevelIDMatches(a, b string) bool {
+	if len(a) > 6 || len(b) > 6 {
+		return false
+	}
+
 	aa, err := hex.DecodeString(a)
 	if err != nil || len(aa) < 2 {
 		return false
@@ -16,10 +20,12 @@ func profileLevelIDMatches(a, b string) bool {
 	if err != nil || len(bb) < 2 {
 		return false
 	}
+
 	return aa[0] == bb[0] && aa[1] == bb[1]
 }
 
 type h264FMTP struct {
+	clockRate  uint32
 	parameters map[string]string
 }
 
@@ -41,8 +47,12 @@ func (h *h264FMTP) MimeType() string {
 //	  apply for the level part of profile-level-id and does not apply
 //	  for the other stream properties and capability parameters.
 func (h *h264FMTP) Match(b FMTP) bool {
-	c, ok := b.(*h264FMTP)
+	fmtp, ok := b.(*h264FMTP)
 	if !ok {
+		return false
+	}
+
+	if !ClockRateEqual(h.MimeType(), h.clockRate, fmtp.clockRate) {
 		return false
 	}
 
@@ -51,7 +61,7 @@ func (h *h264FMTP) Match(b FMTP) bool {
 	if !hok {
 		return false
 	}
-	cpmode, cok := c.parameters["packetization-mode"]
+	cpmode, cok := fmtp.parameters["packetization-mode"]
 	if !cok {
 		return false
 	}
@@ -66,7 +76,7 @@ func (h *h264FMTP) Match(b FMTP) bool {
 		return false
 	}
 
-	cplid, cok := c.parameters["profile-level-id"]
+	cplid, cok := fmtp.parameters["profile-level-id"]
 	if !cok {
 		return false
 	}
@@ -80,5 +90,6 @@ func (h *h264FMTP) Match(b FMTP) bool {
 
 func (h *h264FMTP) Parameter(key string) (string, bool) {
 	v, ok := h.parameters[key]
+
 	return v, ok
 }

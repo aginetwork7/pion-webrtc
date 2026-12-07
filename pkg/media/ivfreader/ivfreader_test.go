@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package ivfreader
@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// buildIVFContainer takes frames and prepends valid IVF file header
+// buildIVFContainer takes frames and prepends valid IVF file header.
 func buildIVFContainer(frames ...*[]byte) *bytes.Buffer {
 	// Valid IVF file header taken from: https://github.com/webmproject/...
 	// vp8-test-vectors/blob/master/vp80-00-comprehensive-001.ivf
@@ -55,6 +55,20 @@ func TestIVFReader_ParseValidFileHeader(t *testing.T) {
 	assert.Equal(uint32(0), header.unused, "bytes should be unused")
 }
 
+func TestIVFReader_ErrorOnZeroTimebaseNumerator(t *testing.T) {
+	assert := assert.New(t)
+	ivf := buildIVFContainer(&[]byte{})
+	headerBytes := ivf.Bytes()
+	for i := 20; i < 24; i++ {
+		headerBytes[i] = 0
+	}
+
+	reader, header, err := NewWith(ivf)
+	assert.Nil(reader, "Reader should not be created for invalid timebase")
+	assert.Nil(header, "Header should be nil when timebase numerator is zero")
+	assert.Equal(errInvalidMediaTimebase, err, "zero timebase numerator should be invalid")
+}
+
 func TestIVFReader_ParseValidFrames(t *testing.T) {
 	assert := assert.New(t)
 
@@ -86,12 +100,7 @@ func TestIVFReader_ParseValidFrames(t *testing.T) {
 	assert.Nil(err, "Should have parsed frame #1 without error")
 	assert.Equal(uint32(4), header.FrameSize, "Frame header frameSize should be 4")
 	assert.Equal(4, len(payload), "Payload should be length 4")
-	assert.Equal(
-		payload,
-		[]byte{
-			0xDE, 0xAD, 0xBE, 0xEF,
-		},
-		"Payload value should be 0xDEADBEEF")
+	assert.Equal(payload, []byte{0xDE, 0xAD, 0xBE, 0xEF}, "Payload value should be 0xDEADBEEF")
 	assert.Equal(int64(ivfFrameHeaderSize+ivfFileHeaderSize+header.FrameSize), reader.bytesReadSuccesfully)
 	previousBytesRead := reader.bytesReadSuccesfully
 
@@ -101,13 +110,7 @@ func TestIVFReader_ParseValidFrames(t *testing.T) {
 	assert.Nil(err, "Should have parsed frame #2 without error")
 	assert.Equal(uint32(12), header.FrameSize, "Frame header frameSize should be 4")
 	assert.Equal(12, len(payload), "Payload should be length 12")
-	assert.Equal(
-		payload,
-		[]byte{
-			0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD,
-			0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF,
-		},
-		"Payload value should be 0xDEADBEEFDEADBEEF")
+	assert.Equal(payload, []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF}, "Payload value should be 0xDEADBEEFDEADBEEF")
 	assert.Equal(int64(ivfFrameHeaderSize+header.FrameSize)+previousBytesRead, reader.bytesReadSuccesfully)
 }
 

@@ -1,17 +1,18 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package webrtc
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 )
 
 func TestOperations_Enqueue(t *testing.T) {
-	updateNegotiationNeededFlagOnEmptyChain := &atomicBool{}
+	updateNegotiationNeededFlagOnEmptyChain := &atomic.Bool{}
 	onNegotiationNeededCalledCount := 0
 	var onNegotiationNeededCalledCountMu sync.Mutex
 	ops := newOperations(updateNegotiationNeededFlagOnEmptyChain, func() {
@@ -21,7 +22,7 @@ func TestOperations_Enqueue(t *testing.T) {
 	})
 	defer ops.GracefulClose()
 
-	for resultSet := 0; resultSet < 100; resultSet++ {
+	for resultSet := range 100 {
 		results := make([]int, 16)
 		resultSetCopy := resultSet
 		for i := range results {
@@ -29,7 +30,7 @@ func TestOperations_Enqueue(t *testing.T) {
 				ops.Enqueue(func() {
 					results[j] = j * j
 					if resultSetCopy > 50 {
-						updateNegotiationNeededFlagOnEmptyChain.set(true)
+						updateNegotiationNeededFlagOnEmptyChain.Store(true)
 					}
 				})
 			}(i)
@@ -46,14 +47,14 @@ func TestOperations_Enqueue(t *testing.T) {
 }
 
 func TestOperations_Done(*testing.T) {
-	ops := newOperations(&atomicBool{}, func() {
+	ops := newOperations(&atomic.Bool{}, func() {
 	})
 	defer ops.GracefulClose()
 	ops.Done()
 }
 
 func TestOperations_GracefulClose(t *testing.T) {
-	ops := newOperations(&atomicBool{}, func() {
+	ops := newOperations(&atomic.Bool{}, func() {
 	})
 
 	counter := 0
@@ -64,7 +65,7 @@ func TestOperations_GracefulClose(t *testing.T) {
 		counterMu.Unlock()
 	}
 	const times = 25
-	for i := 0; i < times; i++ {
+	for range times {
 		ops.Enqueue(incFunc)
 	}
 	ops.Done()
@@ -74,7 +75,7 @@ func TestOperations_GracefulClose(t *testing.T) {
 	assert.Equal(t, counterCur, times)
 
 	ops.GracefulClose()
-	for i := 0; i < times; i++ {
+	for range times {
 		ops.Enqueue(incFunc)
 	}
 	ops.Done()

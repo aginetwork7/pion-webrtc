@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 // ice-single-port demonstrates Pion WebRTC's ability to serve many PeerConnections on a single port.
 package main
@@ -20,7 +19,7 @@ import (
 var api *webrtc.API //nolint
 
 // Everything below is the Pion WebRTC API! Thanks for using it ❤️.
-func doSignaling(w http.ResponseWriter, r *http.Request) {
+func doSignaling(res http.ResponseWriter, req *http.Request) {
 	peerConnection, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		panic(err)
@@ -44,7 +43,7 @@ func doSignaling(w http.ResponseWriter, r *http.Request) {
 	})
 
 	var offer webrtc.SessionDescription
-	if err = json.NewDecoder(r.Body).Decode(&offer); err != nil {
+	if err = json.NewDecoder(req.Body).Decode(&offer); err != nil {
 		panic(err)
 	}
 
@@ -72,8 +71,8 @@ func doSignaling(w http.ResponseWriter, r *http.Request) {
 		panic(err)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	if _, err := w.Write(response); err != nil {
+	res.Header().Set("Content-Type", "application/json")
+	if _, err := res.Write(response); err != nil {
 		panic(err)
 	}
 }

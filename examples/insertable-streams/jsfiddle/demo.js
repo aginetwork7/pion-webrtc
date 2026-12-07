@@ -1,6 +1,6 @@
 /* eslint-env browser */
 
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 // cipherKey that video is encrypted with
@@ -48,7 +48,7 @@ pc.ontrack = function (event) {
 }
 
 // Populate SDP field when finished gathering
-pc.oniceconnectionstatechange = e => log(pc.iceConnectionState)
+pc.onconnectionstatechange = e => log(pc.connectionState)
 pc.onicecandidate = event => {
   if (event.candidate === null) {
     document.getElementById('localSessionDescription').value = btoa(JSON.stringify(pc.localDescription))
@@ -61,6 +61,7 @@ window.startSession = () => {
   if (sd === '') {
     return alert('Session Description must not be empty')
   }
+  document.getElementById('startSessionButton').disabled = true
 
   try {
     pc.setRemoteDescription(JSON.parse(atob(sd)))
