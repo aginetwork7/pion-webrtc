@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 package rtpdump
@@ -8,9 +8,10 @@ import (
 	"errors"
 	"io"
 	"net"
-	"reflect"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestReader(t *testing.T) {
@@ -29,36 +30,18 @@ func TestReader(t *testing.T) {
 			WantErr: errMalformed,
 		},
 		{
-			Name: "hashbang missing ip/port",
-			Data: append(
-				[]byte("#!rtpplay1.0 \n"),
-				0x00, 0x00, 0x00, 0x00,
-				0x00, 0x00, 0x00, 0x00,
-				0x00, 0x00, 0x00, 0x00,
-				0x00, 0x00, 0x00, 0x00,
-			),
+			Name:    "hashbang missing ip/port",
+			Data:    append([]byte("#!rtpplay1.0 \n"), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
 			WantErr: errMalformed,
 		},
 		{
-			Name: "hashbang missing port",
-			Data: append(
-				[]byte("#!rtpplay1.0 0.0.0.0\n"),
-				0x00, 0x00, 0x00, 0x00,
-				0x00, 0x00, 0x00, 0x00,
-				0x00, 0x00, 0x00, 0x00,
-				0x00, 0x00, 0x00, 0x00,
-			),
+			Name:    "hashbang missing port",
+			Data:    append([]byte("#!rtpplay1.0 0.0.0.0\n"), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
 			WantErr: errMalformed,
 		},
 		{
 			Name: "valid empty file",
-			Data: append(
-				validPreamble,
-				0x00, 0x00, 0x00, 0x01,
-				0x00, 0x00, 0x00, 0x00,
-				0x01, 0x01, 0x01, 0x01,
-				0x22, 0xB8, 0x00, 0x00,
-			),
+			Data: append(validPreamble, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x22, 0xB8, 0x00, 0x00),
 			WantHeader: Header{
 				Start:  time.Unix(1, 0).UTC(),
 				Source: net.IPv4(1, 1, 1, 1),
@@ -249,38 +232,36 @@ func TestReader(t *testing.T) {
 			WantErr: nil,
 		},
 	} {
-		r, hdr, err := NewReader(bytes.NewReader(test.Data))
+		reader, hdr, err := NewReader(bytes.NewReader(test.Data))
+		// we validate the error again. at the end of the reading loop.
 		if err != nil {
-			if got, want := err, test.WantErr; !errors.Is(got, want) {
-				t.Fatalf("NewReader(%s) err=%v want %v", test.Name, got, want)
-			}
+			assert.ErrorIs(t, err, test.WantErr, test.Name)
+
 			continue
 		}
-
-		if got, want := hdr, test.WantHeader; !reflect.DeepEqual(got, want) {
-			t.Fatalf("%q Header = %#v, want %#v", test.Name, got, want)
-		}
+		assert.Equal(t, test.WantHeader, hdr, test.Name)
 
 		var nextErr error
 		var packets []Packet
 		for {
-			pkt, err := r.Next()
+			pkt, err := reader.Next()
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			if err != nil {
 				nextErr = err
+
 				break
 			}
 
 			packets = append(packets, pkt)
 		}
 
-		if got, want := nextErr, test.WantErr; !errors.Is(got, want) {
-			t.Fatalf("%s err=%v want %v", test.Name, got, want)
+		if test.WantErr != nil {
+			assert.ErrorIs(t, nextErr, test.WantErr, test.Name)
+		} else {
+			assert.NoError(t, nextErr, test.Name)
 		}
-		if got, want := packets, test.WantPackets; !reflect.DeepEqual(got, want) {
-			t.Fatalf("%q packets=%#v, want %#v", test.Name, got, want)
-		}
+		assert.Equal(t, test.WantPackets, packets, test.Name)
 	}
 }

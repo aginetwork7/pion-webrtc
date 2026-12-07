@@ -1,17 +1,18 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
 import (
+	"context"
 	"errors"
 	"io"
-	"math"
+	"net"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/pion/datachannel"
 	"github.com/pion/logging"
@@ -20,6 +21,38 @@ import (
 )
 
 const sctpMaxChannels = uint16(65535)
+
+var errDataChannelIDInUse = errors.New("data channel ID is in use")
+
+type dataChannelStreamOwner struct {
+	reservedBy *DataChannel
+	// Once bound, ownership follows the SCTP stream, including detached channels.
+	// Keep reset streams eligible for collection even while the ID remains used.
+	stream weak.Pointer[sctp.Stream]
+}
+
+func (owner dataChannelStreamOwner) reserved() bool {
+	return owner.reservedBy != nil && owner.reservedBy.ReadyState() == DataChannelStateConnecting
+}
+
+func newSCTPTransportMetadata(metadata sctp.AssociationMetadata) SCTPTransportMetadata {
+	partialReliabilityMode := SCTPTransportPartialReliabilityModeNone
+	switch metadata.PartialReliabilityMode {
+	case sctp.PartialReliabilityModeForwardTSN:
+		partialReliabilityMode = SCTPTransportPartialReliabilityModeForwardTSN
+	case sctp.PartialReliabilityModeIForwardTSN:
+		partialReliabilityMode = SCTPTransportPartialReliabilityModeIForwardTSN
+	case sctp.PartialReliabilityModeNone:
+		partialReliabilityMode = SCTPTransportPartialReliabilityModeNone
+	}
+
+	return SCTPTransportMetadata{
+		MessageInterleavingEnabled:   metadata.MessageInterleavingEnabled,
+		PartialReliabilityMode:       partialReliabilityMode,
+		ZeroChecksumSendingEnabled:   metadata.ZeroChecksumSendingEnabled,
+		ZeroChecksumReceivingEnabled: metadata.ZeroChecksumReceivingEnabled,
+	}
+}
 
 // SCTPTransport provides details about the SCTP transport.
 type SCTPTransport struct {
@@ -33,10 +66,6 @@ type SCTPTransport struct {
 	// SCTPTransportState doesn't have an enum to distinguish between New/Connecting
 	// so we need a dedicated field
 	isStarted bool
-
-	// MaxMessageSize represents the maximum size of data that can be passed to
-	// DataChannel's send() method.
-	maxMessageSize float64
 
 	// MaxChannels represents the maximum amount of DataChannel's that can
 	// be used simultaneously.
@@ -53,10 +82,12 @@ type SCTPTransport struct {
 
 	// DataChannels
 	dataChannels          []*DataChannel
-	dataChannelIDsUsed    map[uint16]struct{}
+	dataChannelIDsUsed    map[uint16]dataChannelStreamOwner
 	dataChannelsOpened    uint32
 	dataChannelsRequested uint32
 	dataChannelsAccepted  uint32
+
+	localSctpInit []byte
 
 	api *API
 	log logging.LeveledLogger
@@ -71,10 +102,9 @@ func (api *API) NewSCTPTransport(dtls *DTLSTransport) *SCTPTransport {
 		state:              SCTPTransportStateConnecting,
 		api:                api,
 		log:                api.settingEngine.LoggerFactory.NewLogger("ortc"),
-		dataChannelIDsUsed: make(map[uint16]struct{}),
+		dataChannelIDsUsed: make(map[uint16]dataChannelStreamOwner),
 	}
 
-	res.updateMessageSize()
 	res.updateMaxChannels()
 
 	return res
@@ -90,33 +120,64 @@ func (r *SCTPTransport) Transport() *DTLSTransport {
 
 // GetCapabilities returns the SCTPCapabilities of the SCTPTransport.
 func (r *SCTPTransport) GetCapabilities() SCTPCapabilities {
+	var maxMessageSize uint32
+	if a := r.association(); a != nil {
+		maxMessageSize = a.MaxMessageSize()
+	}
+
 	return SCTPCapabilities{
-		MaxMessageSize: 0,
+		MaxMessageSize: maxMessageSize,
 	}
 }
 
 // Start the SCTPTransport. Since both local and remote parties must mutually
 // create an SCTPTransport, SCTP SO (Simultaneous Open) is used to establish
 // a connection over SCTP.
-func (r *SCTPTransport) Start(_ SCTPCapabilities) error {
+func (r *SCTPTransport) Start(capabilities SCTPCapabilities) error {
+	return r.StartContext(context.Background(), capabilities)
+}
+
+// StartContext starts the SCTP transport using the remote capabilities.
+// The context controls SCTP association establishment only. Canceling it after
+// establishment does not close the association. Cancellation returns the context
+// error. If an association is being established, its underlying DTLS connection is
+// closed in the background. A failed association setup leaves the transport closed.
+// An already-canceled context leaves the transport and DTLS connection unchanged.
+//
+//nolint:cyclop
+func (r *SCTPTransport) StartContext(ctx context.Context, capabilities SCTPCapabilities) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if r.isStarted {
 		return nil
 	}
 	r.isStarted = true
 
+	maxMessageSize := capabilities.MaxMessageSize
+	if maxMessageSize == 0 {
+		maxMessageSize = sctpMaxMessageSizeUnsetValue
+	}
+	remoteSctpInit := []byte(capabilities.sctpInit)
+
 	dtlsTransport := r.Transport()
 	if dtlsTransport == nil || dtlsTransport.conn == nil {
 		return errSCTPTransportDTLS
 	}
-	sctpAssociation, err := sctp.Client(sctp.Config{
-		NetConn:              dtlsTransport.conn,
-		MaxReceiveBufferSize: r.api.settingEngine.sctp.maxReceiveBufferSize,
-		EnableZeroChecksum:   r.api.settingEngine.sctp.enableZeroChecksum,
-		LoggerFactory:        r.api.settingEngine.LoggerFactory,
-		RTOMax:               float64(r.api.settingEngine.sctp.rtoMax) / float64(time.Millisecond),
-		BlockWrite:           r.api.settingEngine.detach.DataChannels && r.api.settingEngine.dataChannelBlockWrite,
-	})
+	opts := r.sctpClientOptions(dtlsTransport.conn, maxMessageSize)
+	if len(r.localSctpInit) > 0 && len(remoteSctpInit) > 0 {
+		opts = append(
+			opts,
+			sctp.WithSNAP(r.localSctpInit, remoteSctpInit),
+		)
+	}
+	sctpAssociation, err := sctp.ClientContext(ctx, opts...)
 	if err != nil {
+		r.lock.Lock()
+		r.state = SCTPTransportStateClosed
+		r.lock.Unlock()
+
 		return err
 	}
 
@@ -132,6 +193,7 @@ func (r *SCTPTransport) Start(_ SCTPCapabilities) error {
 			err := d.open(r)
 			if err != nil {
 				r.log.Warnf("failed to open data channel: %s", err)
+
 				continue
 			}
 			openedDCCount++
@@ -142,12 +204,67 @@ func (r *SCTPTransport) Start(_ SCTPCapabilities) error {
 	r.dataChannelsOpened += openedDCCount
 	r.lock.Unlock()
 
-	go r.acceptDataChannels(sctpAssociation, dataChannels)
+	go r.acceptDataChannels(sctpAssociation)
 
 	return nil
 }
 
-// Stop stops the SCTPTransport
+func (r *SCTPTransport) sctpClientOptions(netConn net.Conn, maxMessageSize uint32) []sctp.ClientOption {
+	opts := []sctp.ClientOption{
+		sctp.WithNetConn(netConn),
+		sctp.WithLoggerFactory(r.api.settingEngine.LoggerFactory),
+		sctp.WithMTU(sctpOutboundMTU),
+		sctp.WithMaxMessageSize(maxMessageSize),
+	}
+
+	return append(opts, r.optionalSCTPClientOptions()...)
+}
+
+func (r *SCTPTransport) optionalSCTPClientOptions() []sctp.ClientOption {
+	opts := make([]sctp.ClientOption, 0, 8)
+
+	if r.api.settingEngine.sctp.maxReceiveBufferSize != 0 {
+		opts = append(opts, sctp.WithMaxReceiveBufferSize(r.api.settingEngine.sctp.maxReceiveBufferSize))
+	}
+
+	if r.api.settingEngine.sctp.enableZeroChecksum {
+		opts = append(opts, sctp.WithEnableZeroChecksum(true))
+	}
+
+	if r.api.settingEngine.detach.DataChannels && r.api.settingEngine.dataChannelBlockWrite {
+		opts = append(opts, sctp.WithBlockWrite(true))
+	}
+
+	if r.api.settingEngine.sctp.rtoMax > 0 {
+		opts = append(
+			opts,
+			sctp.WithRTOMax(float64(r.api.settingEngine.sctp.rtoMax)/float64(time.Millisecond)),
+		)
+	}
+
+	if r.api.settingEngine.sctp.rtoMin > 0 {
+		opts = append(
+			opts,
+			sctp.WithRTOMin(float64(r.api.settingEngine.sctp.rtoMin)/float64(time.Millisecond)),
+		)
+	}
+
+	if r.api.settingEngine.sctp.minCwnd != 0 {
+		opts = append(opts, sctp.WithMinCwnd(r.api.settingEngine.sctp.minCwnd))
+	}
+
+	if r.api.settingEngine.sctp.fastRtxWnd != 0 {
+		opts = append(opts, sctp.WithFastRtxWnd(r.api.settingEngine.sctp.fastRtxWnd))
+	}
+
+	if r.api.settingEngine.sctp.cwndCAStep != 0 {
+		opts = append(opts, sctp.WithCwndCAStep(r.api.settingEngine.sctp.cwndCAStep))
+	}
+
+	return opts
+}
+
+// Stop stops the SCTPTransport.
 func (r *SCTPTransport) Stop() error {
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -158,48 +275,86 @@ func (r *SCTPTransport) Stop() error {
 	r.sctpAssociation.Abort("")
 
 	r.sctpAssociation = nil
+	clear(r.dataChannelIDsUsed)
 	r.state = SCTPTransportStateClosed
 
 	return nil
 }
 
-func (r *SCTPTransport) acceptDataChannels(a *sctp.Association, existingDataChannels []*DataChannel) {
-	dataChannels := make([]*datachannel.DataChannel, 0, len(existingDataChannels))
-	for _, dc := range existingDataChannels {
-		dc.mu.Lock()
-		isNil := dc.dataChannel == nil
-		dc.mu.Unlock()
-		if isNil {
+func (r *SCTPTransport) openDataChannelStream(channel *DataChannel, id uint16) (*sctp.Stream, error) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	owner := r.dataChannelIDsUsed[id]
+	if owner.reservedBy != channel && owner.reserved() {
+		return nil, errDataChannelIDInUse
+	}
+	if owner.reservedBy == channel {
+		owner.reservedBy = nil
+		r.dataChannelIDsUsed[id] = owner
+	}
+	if r.sctpAssociation == nil {
+		return nil, errSCTPNotEstablished
+	}
+	stream, err := r.sctpAssociation.OpenStream(id, sctp.PayloadTypeWebRTCBinary)
+	if err != nil {
+		return nil, err
+	}
+	if owner.stream.Value() == stream || stream.State() != sctp.StreamStateOpen {
+		return nil, errDataChannelIDInUse
+	}
+	r.dataChannelIDsUsed[id] = dataChannelStreamOwner{stream: weak.Make(stream)}
+
+	return stream, nil
+}
+
+func (r *SCTPTransport) claimIncomingDataChannelStream(assoc *sctp.Association, stream *sctp.Stream) bool {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	id := stream.StreamIdentifier()
+	owner := r.dataChannelIDsUsed[id]
+	if r.sctpAssociation != assoc || owner.reserved() || owner.stream.Value() == stream ||
+		stream.State() != sctp.StreamStateOpen {
+		return false
+	}
+	r.dataChannelIDsUsed[id] = dataChannelStreamOwner{stream: weak.Make(stream)}
+
+	return true
+}
+
+//nolint:cyclop
+func (r *SCTPTransport) acceptDataChannels(assoc *sctp.Association) {
+	for r.association() == assoc {
+		stream, err := assoc.AcceptStream()
+		if err != nil {
+			break
+		}
+		// Check the ownership of this stream before reading DCEP or sending an ACK.
+		if !r.claimIncomingDataChannelStream(assoc, stream) {
 			continue
 		}
-		dataChannels = append(dataChannels, dc.dataChannel)
-	}
-ACCEPT:
-	for {
-		dc, err := datachannel.Accept(a, &datachannel.Config{
+
+		stream.SetDefaultPayloadType(sctp.PayloadTypeWebRTCBinary)
+		dc, err := datachannel.Server(stream, &datachannel.Config{
 			LoggerFactory: r.api.settingEngine.LoggerFactory,
-		}, dataChannels...)
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				r.log.Errorf("Failed to accept data channel: %v", err)
-				r.onError(err)
-				r.onClose(err)
-			} else {
-				r.onClose(nil)
-			}
-			return
+		})
+		if errors.Is(err, io.EOF) {
+			break
 		}
-		for _, ch := range dataChannels {
-			if ch.StreamIdentifier() == dc.StreamIdentifier() {
-				continue ACCEPT
-			}
+		if err != nil {
+			r.log.Errorf("Failed to accept data channel: %v", err)
+			r.onError(err)
+			r.onClose(err)
+
+			return
 		}
 
 		var (
 			maxRetransmits    *uint16
 			maxPacketLifeTime *uint16
 		)
-		val := uint16(dc.Config.ReliabilityParameter)
+		val := uint16(dc.Config.ReliabilityParameter) //nolint:gosec //G115
 		ordered := true
 
 		switch dc.Config.ChannelType {
@@ -240,7 +395,7 @@ ACCEPT:
 			r.log.Errorf("Failed to accept data channel: %v", err)
 			r.onError(err)
 			// We've received a datachannel with invalid configuration. We can still receive other datachannels.
-			continue ACCEPT
+			continue
 		}
 
 		<-r.onDataChannel(rtcDC)
@@ -255,6 +410,8 @@ ACCEPT:
 			handler(rtcDC)
 		}
 	}
+
+	r.onClose(nil)
 }
 
 // OnError sets an event handler which is invoked when the SCTP Association errors.
@@ -300,7 +457,7 @@ func (r *SCTPTransport) OnDataChannel(f func(*DataChannel)) {
 }
 
 // OnDataChannelOpened sets an event handler which is invoked when a data
-// channel is opened
+// channel is opened.
 func (r *SCTPTransport) OnDataChannelOpened(f func(*DataChannel)) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -311,19 +468,13 @@ func (r *SCTPTransport) onDataChannel(dc *DataChannel) (done chan struct{}) {
 	r.lock.Lock()
 	r.dataChannels = append(r.dataChannels, dc)
 	r.dataChannelsAccepted++
-	if dc.ID() != nil {
-		r.dataChannelIDsUsed[*dc.ID()] = struct{}{}
-	} else {
-		// This cannot happen, the constructor for this datachannel in the caller
-		// takes a pointer to the id.
-		r.log.Errorf("accepted data channel with no ID")
-	}
 	handler := r.onDataChannelHandler
 	r.lock.Unlock()
 
 	done = make(chan struct{})
 	if handler == nil || dc == nil {
 		close(done)
+
 		return
 	}
 
@@ -335,36 +486,6 @@ func (r *SCTPTransport) onDataChannel(dc *DataChannel) (done chan struct{}) {
 	}()
 
 	return
-}
-
-func (r *SCTPTransport) updateMessageSize() {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-
-	var remoteMaxMessageSize float64 = 65536 // pion/webrtc#758
-	var canSendSize float64 = 65536          // pion/webrtc#758
-
-	r.maxMessageSize = r.calcMessageSize(remoteMaxMessageSize, canSendSize)
-}
-
-func (r *SCTPTransport) calcMessageSize(remoteMaxMessageSize, canSendSize float64) float64 {
-	switch {
-	case remoteMaxMessageSize == 0 &&
-		canSendSize == 0:
-		return math.Inf(1)
-
-	case remoteMaxMessageSize == 0:
-		return canSendSize
-
-	case canSendSize == 0:
-		return remoteMaxMessageSize
-
-	case canSendSize > remoteMaxMessageSize:
-		return remoteMaxMessageSize
-
-	default:
-		return canSendSize
-	}
 }
 
 func (r *SCTPTransport) updateMaxChannels() {
@@ -384,16 +505,32 @@ func (r *SCTPTransport) MaxChannels() uint16 {
 	return *r.maxChannels
 }
 
-// State returns the current state of the SCTPTransport
+// State returns the current state of the SCTPTransport.
 func (r *SCTPTransport) State() SCTPTransportState {
 	r.lock.RLock()
 	defer r.lock.RUnlock()
+
 	return r.state
 }
 
-func (r *SCTPTransport) collectStats(collector *statsReportCollector) {
-	collector.Collecting()
+// Metadata returns negotiated SCTP association metadata. The ok return value is
+// false until the SCTP association has been established.
+func (r *SCTPTransport) Metadata() (SCTPTransportMetadata, bool) {
+	association := r.association()
+	if association == nil {
+		return SCTPTransportMetadata{}, false
+	}
 
+	metadata, ok := association.Metadata()
+	if !ok {
+		return SCTPTransportMetadata{}, false
+	}
+
+	return newSCTPTransportMetadata(metadata), true
+}
+
+// Stats reports the current statistics of the SCTPTransport.
+func (r *SCTPTransport) Stats() SCTPTransportStats {
 	stats := SCTPTransportStats{
 		Timestamp: statsTimestampFrom(time.Now()),
 		Type:      StatsTypeSCTPTransport,
@@ -408,19 +545,30 @@ func (r *SCTPTransport) collectStats(collector *statsReportCollector) {
 		stats.CongestionWindow = association.CWND()
 		stats.ReceiverWindow = association.RWND()
 		stats.MTU = association.MTU()
+		if metadata, ok := association.Metadata(); ok {
+			transportMetadata := newSCTPTransportMetadata(metadata)
+			stats.Metadata = &transportMetadata
+		}
 	}
 
+	return stats
+}
+
+func (r *SCTPTransport) collectStats(collector *statsReportCollector) {
+	collector.Collecting()
+	stats := r.Stats()
 	collector.Collect(stats.ID, stats)
 }
 
-func (r *SCTPTransport) generateAndSetDataChannelID(dtlsRole DTLSRole, idOut **uint16) error {
+func (r *SCTPTransport) generateAndSetDataChannelID(
+	dtlsRole DTLSRole, channel *DataChannel, idOut **uint16,
+) error {
 	var id uint16
 	if dtlsRole != DTLSRoleClient {
 		id++
 	}
 
 	maxVal := r.MaxChannels()
-
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
@@ -429,7 +577,8 @@ func (r *SCTPTransport) generateAndSetDataChannelID(dtlsRole DTLSRole, idOut **u
 			continue
 		}
 		*idOut = &id
-		r.dataChannelIDsUsed[id] = struct{}{}
+		r.dataChannelIDsUsed[id] = dataChannelStreamOwner{reservedBy: channel}
+
 		return nil
 	}
 
@@ -443,5 +592,34 @@ func (r *SCTPTransport) association() *sctp.Association {
 	r.lock.RLock()
 	association := r.sctpAssociation
 	r.lock.RUnlock()
+
 	return association
+}
+
+// BufferedAmount returns total amount (in bytes) of currently buffered user data.
+func (r *SCTPTransport) BufferedAmount() int {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if r.sctpAssociation == nil {
+		return 0
+	}
+
+	return r.sctpAssociation.BufferedAmount()
+}
+
+// GetSctpInit returns the current sctp-init attribute and caches the last created.
+// The caller should hold the lock.
+func (r *SCTPTransport) GetSctpInit() []byte {
+	if len(r.localSctpInit) == 0 {
+		var err error
+		r.localSctpInit, err = sctp.GenerateOutOfBandToken(sctp.Config{
+			MaxReceiveBufferSize: r.api.settingEngine.sctp.maxReceiveBufferSize,
+			EnableZeroChecksum:   r.api.settingEngine.sctp.enableZeroChecksum,
+		})
+		if err != nil {
+			r.log.Warnf("Failed to create sctp-init: %v", err)
+		}
+	}
+
+	return r.localSctpInit
 }

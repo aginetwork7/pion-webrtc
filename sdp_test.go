@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -10,12 +9,15 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/pion/sdp/v3"
-	"github.com/pion/transport/v3/test"
+	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestExtractFingerprint(t *testing.T) {
@@ -74,7 +76,7 @@ func TestExtractFingerprint(t *testing.T) {
 	})
 
 	t.Run("Fingerprint from master bundle section", func(t *testing.T) {
-		s := &sdp.SessionDescription{
+		descr := &sdp.SessionDescription{
 			Attributes: []sdp.Attribute{
 				{Key: "group", Value: "BUNDLE 1 0"},
 			},
@@ -90,14 +92,14 @@ func TestExtractFingerprint(t *testing.T) {
 			},
 		}
 
-		fingerprint, hash, err := extractFingerprint(s)
+		fingerprint, hash, err := extractFingerprint(descr)
 		assert.NoError(t, err)
 		assert.Equal(t, fingerprint, "foo")
 		assert.Equal(t, hash, "bar")
 	})
 
 	t.Run("Fingerprint from first media section", func(t *testing.T) {
-		s := &sdp.SessionDescription{
+		descr := &sdp.SessionDescription{
 			MediaDescriptions: []*sdp.MediaDescription{
 				{Attributes: []sdp.Attribute{
 					{Key: "mid", Value: "0"},
@@ -110,7 +112,7 @@ func TestExtractFingerprint(t *testing.T) {
 			},
 		}
 
-		fingerprint, hash, err := extractFingerprint(s)
+		fingerprint, hash, err := extractFingerprint(descr)
 		assert.NoError(t, err)
 		assert.Equal(t, fingerprint, "boo")
 		assert.Equal(t, hash, "zoo")
@@ -267,7 +269,7 @@ func TestExtractICEDetails(t *testing.T) {
 	})
 
 	t.Run("Extracts candidate from media section", func(t *testing.T) {
-		s := &sdp.SessionDescription{
+		sdp := &sdp.SessionDescription{
 			Attributes: []sdp.Attribute{
 				{Key: "group", Value: "BUNDLE video audio"},
 			},
@@ -298,7 +300,7 @@ func TestExtractICEDetails(t *testing.T) {
 			},
 		}
 
-		details, err := extractICEDetails(s, nil)
+		details, err := extractICEDetails(sdp, nil)
 		assert.NoError(t, err)
 		assert.Equal(t, details.Ufrag, "ufrag")
 		assert.Equal(t, details.Password, "pwd")
@@ -307,6 +309,115 @@ func TestExtractICEDetails(t *testing.T) {
 		assert.Equal(t, details.Candidates[0].Typ, ICECandidateTypeHost)
 		assert.Equal(t, details.Candidates[0].SDPMid, "video")
 		assert.Equal(t, details.Candidates[0].SDPMLineIndex, uint16(1))
+	})
+
+	t.Run("ignores malformed candidates when at least one valid candidate is present", func(t *testing.T) {
+		sdp := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Media: "audio",
+					},
+					Attributes: []sdp.Attribute{
+						{Key: "mid", Value: "0"},
+						{Key: "ice-ufrag", Value: defaultUfrag},
+						{Key: "ice-pwd", Value: defaultPwd},
+						// valid candidate
+						{Key: "candidate", Value: "1 1 udp 2122162783 192.168.84.254 46492 typ host generation 0"},
+						// malformed candidate (bad priority)
+						{Key: "candidate", Value: "1 1 udp not-a-priority 192.168.84.254 50000 typ host generation 0"},
+					},
+				},
+			},
+		}
+
+		details, err := extractICEDetails(sdp, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, len(details.Candidates), 1)
+		assert.Equal(t, details.Ufrag, defaultUfrag)
+		assert.Equal(t, details.Password, defaultPwd)
+		assert.Equal(t, details.Candidates[0].Address, "192.168.84.254")
+		assert.Equal(t, details.Candidates[0].Port, uint16(46492))
+	})
+
+	// this test is similar to the previous one, but with the order of candidates is intentionally reversed
+	// to ensure that a malformed candidate doesn't force an early exit and that a valid candidate is still processed.
+	t.Run("ignores malformed candidates with invalid candidates before valid candidate", func(t *testing.T) {
+		sdp := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Media: "audio",
+					},
+					Attributes: []sdp.Attribute{
+						{Key: "mid", Value: "0"},
+						{Key: "ice-ufrag", Value: defaultUfrag},
+						{Key: "ice-pwd", Value: defaultPwd},
+						// malformed candidate (bad priority)
+						{Key: "candidate", Value: "1 0 udp not-a-priority 192.168.84.254 50000 typ host generation 0"},
+						// malformed candidate (bad priority)
+						{Key: "candidate", Value: "1 1 udp not-a-priority 192.168.84.254 50000 typ host generation 1"},
+						// valid candidate
+						{Key: "candidate", Value: "1 1 udp 2122162783 192.168.84.254 46492 typ host generation 0"},
+					},
+				},
+			},
+		}
+
+		details, err := extractICEDetails(sdp, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, len(details.Candidates), 1)
+		assert.Equal(t, details.Ufrag, defaultUfrag)
+		assert.Equal(t, details.Password, defaultPwd)
+		assert.Equal(t, details.Candidates[0].Address, "192.168.84.254")
+		assert.Equal(t, details.Candidates[0].Port, uint16(46492))
+	})
+
+	t.Run("returns error when all candidates are malformed", func(t *testing.T) {
+		sdp := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Media: "audio",
+					},
+					Attributes: []sdp.Attribute{
+						{Key: "mid", Value: "0"},
+						{Key: "ice-ufrag", Value: defaultUfrag},
+						{Key: "ice-pwd", Value: defaultPwd},
+						// only malformed candidate (bad priority)
+						{Key: "candidate", Value: "1 1 udp not-a-priority 192.168.84.254 50000 typ host generation 0"},
+					},
+				},
+			},
+		}
+
+		_, err := extractICEDetails(sdp, nil)
+		assert.Error(t, err)
+	})
+
+	t.Run("unknown candidate types are ignored", func(t *testing.T) {
+		sdp := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Media: "audio",
+					},
+					Attributes: []sdp.Attribute{
+						{Key: "mid", Value: "0"},
+						{Key: "ice-ufrag", Value: defaultUfrag},
+						{Key: "ice-pwd", Value: defaultPwd},
+						// candidate with unknown type -> should be discarded, but not fatal
+						{Key: "candidate", Value: "1 1 udp 2122162783 192.168.84.254 46492 typ zzz generation 0"},
+					},
+				},
+			},
+		}
+
+		details, err := extractICEDetails(sdp, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, details.Ufrag, defaultUfrag)
+		assert.Equal(t, details.Password, defaultPwd)
+		assert.Equal(t, len(details.Candidates), 0)
 	})
 }
 
@@ -365,7 +476,7 @@ func TestSelectCandidateMediaSection(t *testing.T) {
 
 func TestTrackDetailsFromSDP(t *testing.T) {
 	t.Run("Tracks unknown, audio and video with RTX", func(t *testing.T) {
-		s := &sdp.SessionDescription{
+		descr := &sdp.SessionDescription{
 			MediaDescriptions: []*sdp.MediaDescription{
 				{
 					MediaName: sdp.MediaName{
@@ -422,7 +533,7 @@ func TestTrackDetailsFromSDP(t *testing.T) {
 			},
 		}
 
-		tracks := trackDetailsFromSDP(nil, s)
+		tracks := trackDetailsFromSDP(nil, descr)
 		assert.Equal(t, 3, len(tracks))
 		if trackDetail := trackDetailsForSSRC(tracks, 1000); trackDetail != nil {
 			assert.Fail(t, "got the unknown track ssrc:1000 which should have been skipped")
@@ -454,8 +565,40 @@ func TestTrackDetailsFromSDP(t *testing.T) {
 		}
 	})
 
+	t.Run("Tracks unknown, video with RTX and FEC", func(t *testing.T) {
+		descr := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Media: "video",
+					},
+					Attributes: []sdp.Attribute{
+						{Key: "mid", Value: "0"},
+						{Key: "sendrecv"},
+						{Key: "ssrc-group", Value: "FID 3000 4000"},
+						{Key: "ssrc-group", Value: "FEC-FR 3000 5000"},
+						{Key: "ssrc", Value: "3000 msid:video_trk_label video_trk_guid"},
+						{Key: "ssrc", Value: "4000 msid:rtx_trk_label rtx_trk_guid"},
+						{Key: "ssrc", Value: "5000 msid:fec_trk_label fec_trk_guid"},
+					},
+				},
+			},
+		}
+
+		tracks := trackDetailsFromSDP(nil, descr)
+		assert.Equal(t, 1, len(tracks))
+		track := tracks[0]
+		assert.Equal(t, RTPCodecTypeVideo, track.kind)
+		assert.Equal(t, SSRC(3000), track.ssrcs[0])
+		assert.Equal(t, "video_trk_label", track.streamID)
+		require.NotNil(t, track.rtxSsrc, "missing RTX ssrc for video track")
+		assert.Equal(t, SSRC(4000), *track.rtxSsrc)
+		require.NotNil(t, track.fecSsrc, "missing FEC ssrc for video track")
+		assert.Equal(t, SSRC(5000), *track.fecSsrc)
+	})
+
 	t.Run("inactive and recvonly tracks ignored", func(t *testing.T) {
-		s := &sdp.SessionDescription{
+		descr := &sdp.SessionDescription{
 			MediaDescriptions: []*sdp.MediaDescription{
 				{
 					MediaName: sdp.MediaName{
@@ -477,11 +620,11 @@ func TestTrackDetailsFromSDP(t *testing.T) {
 				},
 			},
 		}
-		assert.Equal(t, 0, len(trackDetailsFromSDP(nil, s)))
+		assert.Equal(t, 0, len(trackDetailsFromSDP(nil, descr)))
 	})
 
 	t.Run("ssrc-group after ssrc", func(t *testing.T) {
-		s := &sdp.SessionDescription{
+		descr := &sdp.SessionDescription{
 			MediaDescriptions: []*sdp.MediaDescription{
 				{
 					MediaName: sdp.MediaName{
@@ -510,44 +653,48 @@ func TestTrackDetailsFromSDP(t *testing.T) {
 			},
 		}
 
-		tracks := trackDetailsFromSDP(nil, s)
+		tracks := trackDetailsFromSDP(nil, descr)
 		assert.Equal(t, 2, len(tracks))
-		assert.Equal(t, SSRC(4000), *tracks[0].repairSsrc)
-		assert.Equal(t, SSRC(6000), *tracks[1].repairSsrc)
+		assert.Equal(t, SSRC(4000), *tracks[0].rtxSsrc)
+		assert.Equal(t, SSRC(6000), *tracks[1].rtxSsrc)
 	})
 }
 
 func TestHaveApplicationMediaSection(t *testing.T) {
 	t.Run("Audio only", func(t *testing.T) {
-		s := &sdp.SessionDescription{
-			MediaDescriptions: []*sdp.MediaDescription{
-				{
-					MediaName: sdp.MediaName{
-						Media: "audio",
-					},
-					Attributes: []sdp.Attribute{
-						{Key: "sendrecv"},
-						{Key: "ssrc", Value: "2000"},
+		descr := &SessionDescription{
+			parsed: &sdp.SessionDescription{
+				MediaDescriptions: []*sdp.MediaDescription{
+					{
+						MediaName: sdp.MediaName{
+							Media: "audio",
+						},
+						Attributes: []sdp.Attribute{
+							{Key: "sendrecv"},
+							{Key: "ssrc", Value: "2000"},
+						},
 					},
 				},
 			},
 		}
 
-		assert.False(t, haveApplicationMediaSection(s))
+		assert.Nil(t, haveDataChannel(descr))
 	})
 
 	t.Run("Application", func(t *testing.T) {
-		s := &sdp.SessionDescription{
-			MediaDescriptions: []*sdp.MediaDescription{
-				{
-					MediaName: sdp.MediaName{
-						Media: mediaSectionApplication,
+		s := SessionDescription{
+			parsed: &sdp.SessionDescription{
+				MediaDescriptions: []*sdp.MediaDescription{
+					{
+						MediaName: sdp.MediaName{
+							Media: mediaSectionApplication,
+						},
 					},
 				},
 			},
 		}
 
-		assert.True(t, haveApplicationMediaSection(s))
+		assert.NotNil(t, haveDataChannel(&s))
 	})
 }
 
@@ -586,25 +733,24 @@ func TestMediaDescriptionFingerprints(t *testing.T) {
 		},
 	}
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		media[i].transceivers[0].setSender(&RTPSender{})
 		media[i].transceivers[0].setDirection(RTPTransceiverDirectionSendonly)
 	}
 
 	fingerprintTest := func(SDPMediaDescriptionFingerprints bool, expectedFingerprintCount int) func(t *testing.T) {
 		return func(t *testing.T) {
-			s := &sdp.SessionDescription{}
+			t.Helper()
+
+			testSdp := &sdp.SessionDescription{}
 
 			dtlsFingerprints, err := certificate.GetFingerprints()
 			assert.NoError(t, err)
 
-			s, err = populateSDP(s, false,
-				dtlsFingerprints,
-				SDPMediaDescriptionFingerprints,
-				false, true, engine, sdp.ConnectionRoleActive, []ICECandidate{}, ICEParameters{}, media, ICEGatheringStateNew, nil)
+			testSdp, err = populateSDP(testSdp, false, dtlsFingerprints, SDPMediaDescriptionFingerprints, false, true, engine, sdp.ConnectionRoleActive, []ICECandidate{}, ICEParameters{}, media, ICEGatheringStateNew, nil, 0, false, false)
 			assert.NoError(t, err)
 
-			sdparray, err := s.Marshal()
+			sdparray, err := testSdp.Marshal()
 			assert.NoError(t, err)
 
 			assert.Equal(t, strings.Count(string(sdparray), "sha-256"), expectedFingerprintCount)
@@ -615,7 +761,7 @@ func TestMediaDescriptionFingerprints(t *testing.T) {
 	t.Run("Per-Session Description Fingerprints", fingerprintTest(false, 1))
 }
 
-func TestPopulateSDP(t *testing.T) {
+func TestPopulateSDP(t *testing.T) { //nolint:cyclop
 	t.Run("rid", func(t *testing.T) {
 		se := SettingEngine{}
 
@@ -640,13 +786,30 @@ func TestPopulateSDP(t *testing.T) {
 
 		d := &sdp.SessionDescription{}
 
-		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil)
+		offerSdp, err := populateSDP(
+			d,
+			false,
+			[]DTLSFingerprint{},
+			se.sdpMediaLevelFingerprints,
+			se.candidates.ICELite,
+			true,
+			me,
+			connectionRoleFromDtlsRole(defaultDtlsRoleOffer),
+			[]ICECandidate{},
+			ICEParameters{},
+			mediaSections,
+			ICEGatheringStateComplete,
+			nil,
+			se.getSCTPMaxMessageSize(),
+			se.ignoreRidPauseForRecv,
+			false,
+		)
 		assert.Nil(t, err)
 
 		// Test contains rid map keys
 		var ridFound int
 		for _, desc := range offerSdp.MediaDescriptions {
-			if desc.MediaName.Media != "video" {
+			if desc.MediaName.Media != string(MediaKindVideo) {
 				continue
 			}
 			ridsInSDP := getRids(desc)
@@ -661,43 +824,101 @@ func TestPopulateSDP(t *testing.T) {
 		}
 		assert.Equal(t, 2, ridFound, "All rid keys should be present")
 	})
+	t.Run("rid - ignore paused", func(t *testing.T) {
+		se := SettingEngine{}
+		se.SetIgnoreRidPauseForRecv(true)
+
+		me := &MediaEngine{}
+		assert.NoError(t, me.RegisterDefaultCodecs())
+		api := NewAPI(WithMediaEngine(me))
+
+		tr := &RTPTransceiver{kind: RTPCodecTypeVideo, api: api, codecs: me.videoCodecs}
+		tr.setDirection(RTPTransceiverDirectionRecvonly)
+		rids := []*simulcastRid{
+			{
+				id:        "ridkey",
+				attrValue: "some",
+			},
+			{
+				id:        "ridPaused",
+				attrValue: "some2",
+				paused:    true,
+			},
+		}
+		mediaSections := []mediaSection{{id: "video", transceivers: []*RTPTransceiver{tr}, rids: rids}}
+
+		d := &sdp.SessionDescription{}
+
+		offerSdp, err := populateSDP(
+			d,
+			false,
+			[]DTLSFingerprint{},
+			se.sdpMediaLevelFingerprints,
+			se.candidates.ICELite,
+			true,
+			me,
+			connectionRoleFromDtlsRole(defaultDtlsRoleOffer),
+			[]ICECandidate{},
+			ICEParameters{},
+			mediaSections,
+			ICEGatheringStateComplete,
+			nil,
+			se.getSCTPMaxMessageSize(),
+			se.ignoreRidPauseForRecv,
+			false,
+		)
+		assert.Nil(t, err)
+
+		// Test contains rid map keys
+		var ridFound int
+		for _, desc := range offerSdp.MediaDescriptions {
+			if desc.MediaName.Media != string(MediaKindVideo) {
+				continue
+			}
+			ridsInSDP := getRids(desc)
+			for _, rid := range ridsInSDP {
+				if rid.id == "ridkey" && !rid.paused {
+					ridFound++
+				}
+				if rid.id == "ridPaused" && !rid.paused {
+					ridFound++
+				}
+			}
+		}
+		assert.Equal(t, 2, ridFound, "All rid keys should be present")
+	})
 	t.Run("SetCodecPreferences", func(t *testing.T) {
 		se := SettingEngine{}
 
 		me := &MediaEngine{}
 		assert.NoError(t, me.RegisterDefaultCodecs())
 		api := NewAPI(WithMediaEngine(me))
-		me.pushCodecs(me.videoCodecs, RTPCodecTypeVideo)
-		me.pushCodecs(me.audioCodecs, RTPCodecTypeAudio)
+		assert.NoError(t, me.pushCodecs(me.videoCodecs, RTPCodecTypeVideo))
+		assert.NoError(t, me.pushCodecs(me.audioCodecs, RTPCodecTypeAudio))
 
 		tr := &RTPTransceiver{kind: RTPCodecTypeVideo, api: api, codecs: me.videoCodecs}
 		tr.setDirection(RTPTransceiverDirectionRecvonly)
-		codecErr := tr.SetCodecPreferences([]RTPCodecParameters{
-			{
-				RTPCodecCapability: RTPCodecCapability{MimeTypeVP8, 90000, 0, "", nil},
-				PayloadType:        96,
-			},
-		})
+		codecErr := tr.SetCodecPreferences([]RTPCodecParameters{{RTPCodecCapability: RTPCodecCapability{MimeTypeVP8, 90000, 0, "", nil}, PayloadType: 96}})
 		assert.NoError(t, codecErr)
 
 		mediaSections := []mediaSection{{id: "video", transceivers: []*RTPTransceiver{tr}}}
 
 		d := &sdp.SessionDescription{}
 
-		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil)
+		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil, se.getSCTPMaxMessageSize(), false, false)
 		assert.Nil(t, err)
 
 		// Test codecs
 		foundVP8 := false
 		for _, desc := range offerSdp.MediaDescriptions {
-			if desc.MediaName.Media != "video" {
+			if desc.MediaName.Media != string(MediaKindVideo) {
 				continue
 			}
 			for _, a := range desc.Attributes {
 				if strings.Contains(a.Key, "rtpmap") {
-					if a.Value == "98 VP9/90000" {
-						t.Fatal("vp9 should not be present in sdp")
-					} else if a.Value == "96 VP8/90000" {
+					assert.NotEqual(t, a.Value, "98 VP9/90000", "vp9 should not be present in sdp")
+
+					if a.Value == "96 VP8/90000" {
 						foundVP8 = true
 					}
 				}
@@ -709,7 +930,24 @@ func TestPopulateSDP(t *testing.T) {
 		se := SettingEngine{}
 		se.SetLite(true)
 
-		offerSdp, err := populateSDP(&sdp.SessionDescription{}, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, &MediaEngine{}, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, []mediaSection{}, ICEGatheringStateComplete, nil)
+		offerSdp, err := populateSDP(
+			&sdp.SessionDescription{},
+			false,
+			[]DTLSFingerprint{},
+			se.sdpMediaLevelFingerprints,
+			se.candidates.ICELite,
+			true,
+			&MediaEngine{},
+			connectionRoleFromDtlsRole(defaultDtlsRoleOffer),
+			[]ICECandidate{},
+			ICEParameters{},
+			[]mediaSection{},
+			ICEGatheringStateComplete,
+			nil,
+			se.getSCTPMaxMessageSize(),
+			false,
+			false,
+		)
 		assert.Nil(t, err)
 
 		var found bool
@@ -719,6 +957,7 @@ func TestPopulateSDP(t *testing.T) {
 				// ice-lite does not have value (e.g. ":<value>") and it should be an empty string
 				if a.Value == "" {
 					found = true
+
 					break
 				}
 			}
@@ -729,26 +968,26 @@ func TestPopulateSDP(t *testing.T) {
 		se := SettingEngine{}
 
 		me := &MediaEngine{}
-		registerCodecErr := me.RegisterCodec(RTPCodecParameters{
-			RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil},
-			PayloadType:        96,
-		}, RTPCodecTypeVideo)
+		registerCodecErr := me.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 96}, RTPCodecTypeVideo)
 		assert.NoError(t, registerCodecErr)
 		api := NewAPI(WithMediaEngine(me))
 
 		videoTransceiver := &RTPTransceiver{kind: RTPCodecTypeVideo, api: api, codecs: me.videoCodecs}
 		audioTransceiver := &RTPTransceiver{kind: RTPCodecTypeAudio, api: api, codecs: []RTPCodecParameters{}}
-		mediaSections := []mediaSection{{id: "video", transceivers: []*RTPTransceiver{videoTransceiver}}, {id: "audio", transceivers: []*RTPTransceiver{audioTransceiver}}}
+		mediaSections := []mediaSection{
+			{id: "video", transceivers: []*RTPTransceiver{videoTransceiver}},
+			{id: "audio", transceivers: []*RTPTransceiver{audioTransceiver}},
+		}
 
 		d := &sdp.SessionDescription{}
 
-		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil)
+		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil, se.getSCTPMaxMessageSize(), false, false)
 		assert.NoError(t, err)
 
 		// Test codecs
 		foundRejectedTrack := false
 		for _, desc := range offerSdp.MediaDescriptions {
-			if desc.MediaName.Media != "audio" {
+			if desc.MediaName.Media != string(MediaKindAudio) {
 				continue
 			}
 			assert.True(t, desc.ConnectionInformation != nil, "connection information must be provided for rejected tracks")
@@ -760,7 +999,24 @@ func TestPopulateSDP(t *testing.T) {
 	})
 	t.Run("allow mixed extmap", func(t *testing.T) {
 		se := SettingEngine{}
-		offerSdp, err := populateSDP(&sdp.SessionDescription{}, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, &MediaEngine{}, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, []mediaSection{}, ICEGatheringStateComplete, nil)
+		offerSdp, err := populateSDP(
+			&sdp.SessionDescription{},
+			false,
+			[]DTLSFingerprint{},
+			se.sdpMediaLevelFingerprints,
+			se.candidates.ICELite,
+			true,
+			&MediaEngine{},
+			connectionRoleFromDtlsRole(defaultDtlsRoleOffer),
+			[]ICECandidate{},
+			ICEParameters{},
+			[]mediaSection{},
+			ICEGatheringStateComplete,
+			nil,
+			se.getSCTPMaxMessageSize(),
+			false,
+			false,
+		)
 		assert.Nil(t, err)
 
 		var found bool
@@ -769,13 +1025,30 @@ func TestPopulateSDP(t *testing.T) {
 			if a.Key == sdp.AttrKeyExtMapAllowMixed {
 				if a.Value == "" {
 					found = true
+
 					break
 				}
 			}
 		}
 		assert.Equal(t, true, found, "AllowMixedExtMap key should be present")
 
-		offerSdp, err = populateSDP(&sdp.SessionDescription{}, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, false, &MediaEngine{}, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, []mediaSection{}, ICEGatheringStateComplete, nil)
+		offerSdp, err = populateSDP(
+			&sdp.SessionDescription{},
+			false,
+			[]DTLSFingerprint{},
+			se.sdpMediaLevelFingerprints,
+			se.candidates.ICELite,
+			false, &MediaEngine{},
+			connectionRoleFromDtlsRole(defaultDtlsRoleOffer),
+			[]ICECandidate{},
+			ICEParameters{},
+			[]mediaSection{},
+			ICEGatheringStateComplete,
+			nil,
+			se.getSCTPMaxMessageSize(),
+			false,
+			false,
+		)
 		assert.Nil(t, err)
 
 		found = false
@@ -784,6 +1057,7 @@ func TestPopulateSDP(t *testing.T) {
 			if a.Key == sdp.AttrKeyExtMapAllowMixed {
 				if a.Value == "" {
 					found = true
+
 					break
 				}
 			}
@@ -803,7 +1077,7 @@ func TestPopulateSDP(t *testing.T) {
 
 		d := &sdp.SessionDescription{}
 
-		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil)
+		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil, se.getSCTPMaxMessageSize(), false, false)
 		assert.Nil(t, err)
 
 		bundle, ok := offerSdp.Attribute(sdp.AttrKeyGroup)
@@ -828,7 +1102,7 @@ func TestPopulateSDP(t *testing.T) {
 		d := &sdp.SessionDescription{}
 
 		matchedBundle := "audio"
-		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, &matchedBundle)
+		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, &matchedBundle, se.getSCTPMaxMessageSize(), false, false)
 		assert.Nil(t, err)
 
 		bundle, ok := offerSdp.Attribute(sdp.AttrKeyGroup)
@@ -855,16 +1129,114 @@ func TestPopulateSDP(t *testing.T) {
 		d := &sdp.SessionDescription{}
 
 		matchedBundle := ""
-		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, &matchedBundle)
+		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, &matchedBundle, se.getSCTPMaxMessageSize(), false, false)
 		assert.Nil(t, err)
 
 		_, ok := offerSdp.Attribute(sdp.AttrKeyGroup)
 		assert.False(t, ok)
 	})
+	t.Run("rtcp-fb trailing space", func(t *testing.T) {
+		se := SettingEngine{}
+
+		me := &MediaEngine{}
+		assert.NoError(t, me.RegisterDefaultCodecs())
+		api := NewAPI(WithMediaEngine(me))
+
+		tr := &RTPTransceiver{kind: RTPCodecTypeVideo, api: api, codecs: me.videoCodecs}
+		mediaSections := []mediaSection{{id: "0", transceivers: []*RTPTransceiver{tr}}}
+
+		d := &sdp.SessionDescription{}
+
+		offerSdp, err := populateSDP(d, false, []DTLSFingerprint{}, se.sdpMediaLevelFingerprints, se.candidates.ICELite, true, me, connectionRoleFromDtlsRole(defaultDtlsRoleOffer), []ICECandidate{}, ICEParameters{}, mediaSections, ICEGatheringStateComplete, nil, se.getSCTPMaxMessageSize(), false, false)
+		assert.Nil(t, err)
+
+		for _, desc := range offerSdp.MediaDescriptions {
+			for _, a := range desc.Attributes {
+				assert.False(t, strings.HasSuffix(a.String(), " "))
+			}
+		}
+	})
+	t.Run("cryptex media-level", func(t *testing.T) {
+		se := SettingEngine{}
+
+		me := &MediaEngine{}
+		assert.NoError(t, me.RegisterDefaultCodecs())
+		api := NewAPI(WithMediaEngine(me))
+
+		tr := &RTPTransceiver{kind: RTPCodecTypeVideo, api: api, codecs: me.videoCodecs}
+		tr.setDirection(RTPTransceiverDirectionRecvonly)
+		mediaSections := []mediaSection{{id: "video", transceivers: []*RTPTransceiver{tr}, cryptex: true}}
+
+		d := &sdp.SessionDescription{}
+		offerSdp, err := populateSDP(
+			d,
+			false,
+			[]DTLSFingerprint{},
+			se.sdpMediaLevelFingerprints,
+			se.candidates.ICELite,
+			true,
+			me,
+			connectionRoleFromDtlsRole(defaultDtlsRoleOffer),
+			[]ICECandidate{},
+			ICEParameters{},
+			mediaSections,
+			ICEGatheringStateComplete,
+			nil,
+			se.getSCTPMaxMessageSize(),
+			se.ignoreRidPauseForRecv,
+			false,
+		)
+		assert.NoError(t, err)
+
+		found := false
+		for _, md := range offerSdp.MediaDescriptions {
+			if md.MediaName.Media != string(MediaKindVideo) {
+				continue
+			}
+			_, ok := md.Attribute(sdp.AttrKeyCryptex)
+			found = found || ok
+		}
+		assert.True(t, found, "expected a=cryptex on video media section")
+	})
+	t.Run("cryptex session-level", func(t *testing.T) {
+		se := SettingEngine{}
+
+		me := &MediaEngine{}
+		assert.NoError(t, me.RegisterDefaultCodecs())
+		api := NewAPI(WithMediaEngine(me))
+
+		tr := &RTPTransceiver{kind: RTPCodecTypeVideo, api: api, codecs: me.videoCodecs}
+		tr.setDirection(RTPTransceiverDirectionRecvonly)
+		mediaSections := []mediaSection{{id: "video", transceivers: []*RTPTransceiver{tr}}}
+
+		d := &sdp.SessionDescription{}
+		offerSdp, err := populateSDP(
+			d,
+			false,
+			[]DTLSFingerprint{},
+			se.sdpMediaLevelFingerprints,
+			se.candidates.ICELite,
+			true,
+			me,
+			connectionRoleFromDtlsRole(defaultDtlsRoleOffer),
+			[]ICECandidate{},
+			ICEParameters{},
+			mediaSections,
+			ICEGatheringStateComplete,
+			nil,
+			se.getSCTPMaxMessageSize(),
+			se.ignoreRidPauseForRecv,
+			true,
+		)
+		assert.NoError(t, err)
+
+		_, ok := offerSdp.Attribute(sdp.AttrKeyCryptex)
+		assert.True(t, ok, "expected session-level a=cryptex")
+	})
 }
 
 func TestGetRIDs(t *testing.T) {
-	m := []*sdp.MediaDescription{
+	mediaDescr := []*sdp.MediaDescription{
 		{
 			MediaName: sdp.MediaName{
 				Media: "video",
@@ -876,13 +1248,14 @@ func TestGetRIDs(t *testing.T) {
 		},
 	}
 
-	rids := getRids(m[0])
+	rids := getRids(mediaDescr[0])
 
 	assert.NotEmpty(t, rids, "Rid mapping should be present")
 	found := false
 	for _, rid := range rids {
 		if rid.id == "f" {
 			found = true
+
 			break
 		}
 	}
@@ -891,24 +1264,76 @@ func TestGetRIDs(t *testing.T) {
 	}
 }
 
+// TestGetRIDs_EmptySimulcastTokens verifies that getRids does not panic when the
+// a=simulcast: attribute contains empty tokens (trailing ";", ";;", or a
+// direction-only value with no rid list).
+func TestGetRIDs_EmptySimulcastTokens(t *testing.T) {
+	cases := []struct {
+		name          string
+		simulcastVal  string
+		ridAttrs      []string
+		wantPausedIDs []string
+	}{
+		{
+			name:         "trailing semicolon",
+			simulcastVal: "send 1;",
+			ridAttrs:     []string{"1 send", "2 send"},
+		},
+		{
+			name:          "double semicolon",
+			simulcastVal:  "send 1;;~2",
+			ridAttrs:      []string{"1 send", "2 send"},
+			wantPausedIDs: []string{"2"},
+		},
+		{
+			name:         "empty rid list after direction",
+			simulcastVal: "send ",
+			ridAttrs:     []string{"1 send"},
+		},
+		{
+			name:         "direction only no space",
+			simulcastVal: "send",
+			ridAttrs:     []string{"1 send"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := []sdp.Attribute{
+				{Key: sdpAttributeSimulcast, Value: tc.simulcastVal},
+			}
+			for _, v := range tc.ridAttrs {
+				attrs = append(attrs, sdp.Attribute{Key: sdpAttributeRid, Value: v})
+			}
+			media := &sdp.MediaDescription{
+				MediaName:  sdp.MediaName{Media: "video"},
+				Attributes: attrs,
+			}
+
+			// Must not panic.
+			rids := getRids(media)
+
+			for _, pausedID := range tc.wantPausedIDs {
+				found := false
+				for _, rid := range rids {
+					if rid.id == pausedID {
+						assert.True(t, rid.paused, "rid %q should be paused", pausedID)
+						found = true
+
+						break
+					}
+				}
+				assert.True(t, found, "rid %q not found in result", pausedID)
+			}
+		})
+	}
+}
+
 func TestCodecsFromMediaDescription(t *testing.T) {
 	t.Run("Codec Only", func(t *testing.T) {
-		codecs, err := codecsFromMediaDescription(&sdp.MediaDescription{
-			MediaName: sdp.MediaName{
-				Media:   "audio",
-				Formats: []string{"111"},
-			},
-			Attributes: []sdp.Attribute{
-				{Key: "rtpmap", Value: "111 opus/48000/2"},
-			},
-		})
+		codecs, err := codecsFromMediaDescription(&sdp.MediaDescription{MediaName: sdp.MediaName{Media: "audio", Formats: []string{"111"}}, Attributes: []sdp.Attribute{{Key: "rtpmap", Value: "111 opus/48000/2"}}})
 
-		assert.Equal(t, codecs, []RTPCodecParameters{
-			{
-				RTPCodecCapability: RTPCodecCapability{MimeTypeOpus, 48000, 2, "", []RTCPFeedback{}},
-				PayloadType:        111,
-			},
-		})
+		assert.Equal(t, codecs, []RTPCodecParameters{{RTPCodecCapability: RTPCodecCapability{MimeTypeOpus, 48000, 2, "", []RTCPFeedback{}}, PayloadType: 111}})
 		assert.NoError(t, err)
 	})
 
@@ -928,34 +1353,20 @@ func TestCodecsFromMediaDescription(t *testing.T) {
 			},
 		})
 
-		assert.Equal(t, codecs, []RTPCodecParameters{
-			{
-				RTPCodecCapability: RTPCodecCapability{MimeTypeOpus, 48000, 2, "minptime=10;useinbandfec=1", []RTCPFeedback{{"goog-remb", ""}, {"ccm", "fir"}, {"nack", ""}}},
-				PayloadType:        111,
-			},
-		})
+		assert.Equal(t, codecs, []RTPCodecParameters{{RTPCodecCapability: RTPCodecCapability{MimeTypeOpus, 48000, 2, "minptime=10;useinbandfec=1", []RTCPFeedback{{"goog-remb", ""}, {"ccm", "fir"}, {"nack", ""}}}, PayloadType: 111}})
 		assert.NoError(t, err)
 	})
 }
 
 func TestRtpExtensionsFromMediaDescription(t *testing.T) {
-	extensions, err := rtpExtensionsFromMediaDescription(&sdp.MediaDescription{
-		MediaName: sdp.MediaName{
-			Media:   "audio",
-			Formats: []string{"111"},
-		},
-		Attributes: []sdp.Attribute{
-			{Key: "extmap", Value: "1 " + sdp.ABSSendTimeURI},
-			{Key: "extmap", Value: "3 " + sdp.SDESMidURI},
-		},
-	})
+	extensions, err := rtpExtensionsFromMediaDescription(&sdp.MediaDescription{MediaName: sdp.MediaName{Media: "audio", Formats: []string{"111"}}, Attributes: []sdp.Attribute{{Key: "extmap", Value: "1 " + sdp.ABSSendTimeURI}, {Key: "extmap", Value: "3 " + sdp.SDESMidURI}}})
 
 	assert.NoError(t, err)
 	assert.Equal(t, extensions[sdp.ABSSendTimeURI], 1)
 	assert.Equal(t, extensions[sdp.SDESMidURI], 3)
 }
 
-// Assert that FEC and RTX SSRCes are present if they are enabled in the MediaEngine
+// Assert that FEC and RTX SSRCes are present if they are enabled in the MediaEngine.
 func Test_SSRC_Groups(t *testing.T) {
 	const offerWithRTX = `v=0
 o=- 930222930247584370 1727933945 IN IP4 0.0.0.0
@@ -1061,33 +1472,24 @@ a=sendrecv
 		t.Run(testCase.name, func(t *testing.T) {
 			checkRTXSupport := func(s *sdp.SessionDescription) {
 				// RTX is never enabled for audio
-				assert.Nil(t, trackDetailsFromSDP(nil, s)[0].repairSsrc)
+				assert.Nil(t, trackDetailsFromSDP(nil, s)[0].rtxSsrc)
 
 				// RTX is conditionally enabled for video
 				if testCase.rtxExpected {
-					assert.NotNil(t, trackDetailsFromSDP(nil, s)[1].repairSsrc)
+					assert.NotNil(t, trackDetailsFromSDP(nil, s)[1].rtxSsrc)
 				} else {
-					assert.Nil(t, trackDetailsFromSDP(nil, s)[1].repairSsrc)
+					assert.Nil(t, trackDetailsFromSDP(nil, s)[1].rtxSsrc)
 				}
 			}
 
-			m := &MediaEngine{}
-			assert.NoError(t, m.RegisterCodec(RTPCodecParameters{
-				RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeOpus, ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil},
-				PayloadType:        101,
-			}, RTPCodecTypeAudio))
-			assert.NoError(t, m.RegisterCodec(RTPCodecParameters{
-				RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil},
-				PayloadType:        96,
-			}, RTPCodecTypeVideo))
+			me := &MediaEngine{}
+			assert.NoError(t, me.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeOpus, ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 101}, RTPCodecTypeAudio))
+			assert.NoError(t, me.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeVP8, ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 96}, RTPCodecTypeVideo))
 			if testCase.enableRTXInMediaEngine {
-				assert.NoError(t, m.RegisterCodec(RTPCodecParameters{
-					RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeRTX, ClockRate: 90000, Channels: 0, SDPFmtpLine: "apt=96", RTCPFeedback: nil},
-					PayloadType:        97,
-				}, RTPCodecTypeVideo))
+				assert.NoError(t, me.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: MimeTypeRTX, ClockRate: 90000, Channels: 0, SDPFmtpLine: "apt=96", RTCPFeedback: nil}, PayloadType: 97}, RTPCodecTypeVideo))
 			}
 
-			peerConnection, err := NewAPI(WithMediaEngine(m)).NewPeerConnection(Configuration{})
+			peerConnection, err := NewAPI(WithMediaEngine(me)).NewPeerConnection(Configuration{})
 			assert.NoError(t, err)
 
 			audioTrack, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeOpus}, "audio-id", "stream-id")
@@ -1116,4 +1518,113 @@ a=sendrecv
 			assert.NoError(t, peerConnection.Close())
 		})
 	}
+}
+
+func TestSctpInit(t *testing.T) {
+	t.Run("base64-encoded sctp-init is valid", func(t *testing.T) {
+		s := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Protos:  []string{"UDP", "DTLS", "SCTP"},
+						Formats: []string{"webrtc-datachannel"},
+					},
+					Attributes: []sdp.Attribute{{Key: "sctp-init", Value: "Q29va2llTW9uc3Rlcg=="}},
+				},
+			},
+		}
+		init, err := getSctpInit(s.MediaDescriptions[0])
+		assert.NoError(t, err)
+		assert.Equal(t, init, []uint8("CookieMonster"))
+	})
+	t.Run("Not base64-encoded sctp-init is rejected", func(t *testing.T) {
+		s := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Protos:  []string{"UDP", "DTLS", "SCTP"},
+						Formats: []string{"webrtc-datachannel"},
+					},
+					Attributes: []sdp.Attribute{{Key: "sctp-init", Value: "*"}},
+				},
+			},
+		}
+		_, err := getSctpInit(s.MediaDescriptions[0])
+		var corruptInputError base64.CorruptInputError
+		assert.ErrorAs(t, err, &corruptInputError)
+	})
+	t.Run("sctp-init is ignored with sctpmap", func(t *testing.T) {
+		sessionDesc := &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{
+				{
+					MediaName: sdp.MediaName{
+						Protos:  []string{"DTLS", "SCTP"},
+						Formats: []string{"5000"},
+					},
+					Attributes: []sdp.Attribute{
+						{Key: "sctpmap", Value: "5000 webrtc-datachannel 1024"},
+						{Key: "sctp-init", Value: "Q29va2llTW9uc3Rlcg=="},
+					},
+				},
+			},
+		}
+		init, err := getSctpInit(sessionDesc.MediaDescriptions[0])
+		assert.NoError(t, err)
+		assert.Nil(t, init)
+	})
+}
+
+func TestGetPeerDirection(t *testing.T) {
+	session := &sdp.SessionDescription{}
+	media := &sdp.MediaDescription{}
+	assert.Equal(t, RTPTransceiverDirectionSendrecv, getPeerDirection(media, session))
+
+	session.WithPropertyAttribute("sendonly")
+	assert.Equal(t, RTPTransceiverDirectionSendonly, getPeerDirection(media, session))
+
+	media.WithPropertyAttribute("recvonly")
+	assert.Equal(t, RTPTransceiverDirectionRecvonly, getPeerDirection(media, session))
+}
+
+func TestPopulateLocalCandidatesDoesNotMutateSDP(t *testing.T) {
+	gatherer, err := NewAPI().NewICEGatherer(ICEGatherOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, gatherer.Close()) })
+	_, err = gatherer.GetLocalCandidates()
+	require.NoError(t, err)
+
+	attributes := make([]sdp.Attribute, 1, 8)
+	attributes[0] = sdp.Attribute{Key: sdp.AttrKeyMID, Value: "0"}
+	original := &SessionDescription{
+		Type: SDPTypeAnswer,
+		parsed: &sdp.SessionDescription{
+			MediaDescriptions: []*sdp.MediaDescription{{Attributes: attributes}},
+		},
+	}
+	before, err := original.parsed.Marshal()
+	require.NoError(t, err)
+	original.SDP = string(before)
+	backing := slices.Clone(attributes[:cap(attributes)])
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			selectCandidateMediaSection(original.parsed)
+		}
+	}()
+	for range 100 {
+		populated := populateLocalCandidates(original, gatherer, ICEGatheringStateComplete)
+		require.NotSame(t, original, populated)
+		assert.Contains(t, populated.SDP, "a=end-of-candidates")
+		assert.Equal(t, SDPTypeAnswer, populated.Type)
+		_, complete := populated.parsed.MediaDescriptions[0].Attribute("end-of-candidates")
+		assert.True(t, complete)
+	}
+	<-done
+
+	after, err := original.parsed.Marshal()
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+	assert.Equal(t, backing, attributes[:cap(attributes)])
 }

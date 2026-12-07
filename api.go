@@ -1,20 +1,13 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
 import (
-	"errors"
-	"os"
-
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/customercryptociphersuite"
 	"github.com/pion/interceptor"
 	"github.com/pion/logging"
-	"github.com/pion/webrtc/v4/pkg/flagcheck"
 )
 
 // API allows configuration of a PeerConnection
@@ -35,38 +28,39 @@ type API struct {
 // It uses the default Codecs and Interceptors unless you customize them
 // using WithMediaEngine and WithInterceptorRegistry respectively.
 func NewAPI(options ...func(*API)) *API {
-	a := &API{
+	api := &API{
 		interceptor:   &interceptor.NoOp{},
 		settingEngine: &SettingEngine{},
 	}
 
 	for _, o := range options {
-		o(a)
+		o(api)
 	}
 
-	if a.settingEngine.LoggerFactory == nil {
-		a.settingEngine.LoggerFactory = logging.NewDefaultLoggerFactory()
+	if api.settingEngine.LoggerFactory == nil {
+		api.settingEngine.LoggerFactory = logging.NewDefaultLoggerFactory()
 	}
 
-	logger := a.settingEngine.LoggerFactory.NewLogger("api")
+	logger := api.settingEngine.LoggerFactory.NewLogger("api")
 
-	if a.mediaEngine == nil {
-		a.mediaEngine = &MediaEngine{}
-		err := a.mediaEngine.RegisterDefaultCodecs()
+	if api.mediaEngine == nil {
+		api.mediaEngine = &MediaEngine{}
+		err := api.mediaEngine.RegisterDefaultCodecs()
 		if err != nil {
 			logger.Errorf("Failed to register default codecs %s", err)
 		}
 	}
 
-	if a.interceptorRegistry == nil {
-		a.interceptorRegistry = &interceptor.Registry{}
-		err := RegisterDefaultInterceptors(a.mediaEngine, a.interceptorRegistry)
+	if api.interceptorRegistry == nil {
+		api.interceptorRegistry = &interceptor.Registry{}
+		err := RegisterDefaultInterceptorsWithOptions(api.mediaEngine, api.interceptorRegistry,
+			WithInterceptorLoggerFactory(api.settingEngine.LoggerFactory))
 		if err != nil {
 			logger.Errorf("Failed to register default interceptors %s", err)
 		}
 	}
 
-	return a
+	return api
 }
 
 // WithMediaEngine allows providing a MediaEngine to the API.
@@ -87,26 +81,6 @@ func WithMediaEngine(m *MediaEngine) func(a *API) {
 func WithSettingEngine(s SettingEngine) func(a *API) {
 	return func(a *API) {
 		a.settingEngine = &s
-		if a.settingEngine.LoggerFactory == nil {
-			a.settingEngine.LoggerFactory = logging.NewDefaultLoggerFactory()
-		}
-		logger := a.settingEngine.LoggerFactory.NewLogger("api")
-
-		if ret, err := flagcheck.CheckSupportAcceleration(); !ret {
-			if err != nil && errors.Is(err, os.ErrNotExist) {
-				logger.Warnf("may support hardware acceleration, use default cipher suite for DTLS")
-				return
-			}
-
-			customerCipherSuitecallback := func() []dtls.CipherSuite {
-				cs := &customercryptociphersuite.TLSEcdheEcdsaWithChaCha20Poly1305Sha256{}
-				return []dtls.CipherSuite{cs}
-			}
-			a.settingEngine.SetDTLSCustomerCipherSuites(customerCipherSuitecallback)
-			logger.Warnf("not support hardware acceleration, use ChaCha20-Poly1305 cipher suite for DTLS")
-		} else {
-			logger.Warnf("support hardware acceleration, use default cipher suite for DTLS")
-		}
 	}
 }
 

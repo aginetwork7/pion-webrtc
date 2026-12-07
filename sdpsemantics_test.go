@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -14,7 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/sdp/v3"
-	"github.com/pion/transport/v3/test"
+	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -28,22 +27,11 @@ func TestSDPSemantics_String(t *testing.T) {
 		{SDPSemanticsUnifiedPlan, "unified-plan"},
 	}
 
-	assert.Equal(t,
-		ErrUnknownType.Error(),
-		SDPSemantics(42).String(),
-	)
+	assert.Equal(t, ErrUnknownType.Error(), SDPSemantics(42).String())
 
 	for i, testCase := range testCases {
-		assert.Equal(t,
-			testCase.expectedString,
-			testCase.value.String(),
-			"testCase: %d %v", i, testCase,
-		)
-		assert.Equal(t,
-			testCase.value,
-			newSDPSemantics(testCase.expectedString),
-			"testCase: %d %v", i, testCase,
-		)
+		assert.Equal(t, testCase.expectedString, testCase.value.String(), "testCase: %d %v", i, testCase)
+		assert.Equal(t, testCase.value, newSDPSemantics(testCase.expectedString), "testCase: %d %v", i, testCase)
 	}
 }
 
@@ -60,11 +48,7 @@ func TestSDPSemantics_JSON(t *testing.T) {
 	for i, testCase := range testCases {
 		res, err := json.Marshal(testCase.value)
 		assert.NoError(t, err)
-		assert.Equal(t,
-			testCase.JSON,
-			res,
-			"testCase: %d %v", i, testCase,
-		)
+		assert.Equal(t, testCase.JSON, res, "testCase: %d %v", i, testCase)
 
 		var v SDPSemantics
 		err = json.Unmarshal(testCase.JSON, &v)
@@ -81,6 +65,7 @@ func getMdNames(sdp *sdp.SessionDescription) []string {
 	for _, media := range sdp.MediaDescriptions {
 		mdNames = append(mdNames, media.MediaName.Media)
 	}
+
 	return mdNames
 }
 
@@ -96,6 +81,7 @@ func extractSsrcList(md *sdp.MediaDescription) []string {
 	for ssrc := range ssrcMap {
 		ssrcList = append(ssrcList, ssrc)
 	}
+
 	return ssrcList
 }
 
@@ -106,29 +92,19 @@ func TestSDPSemantics_PlanBOfferTransceivers(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
 
-	opc, err := NewPeerConnection(Configuration{
-		SDPSemantics: SDPSemanticsPlanB,
-	})
+	opc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsPlanB})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionSendrecv,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendrecv})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionSendrecv,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendrecv})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionSendrecv,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendrecv})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionSendrecv,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendrecv})
 	assert.NoError(t, err)
 
 	offer, err := opc.CreateOffer(nil)
@@ -146,9 +122,7 @@ func TestSDPSemantics_PlanBOfferTransceivers(t *testing.T) {
 		}
 	}
 
-	apc, err := NewPeerConnection(Configuration{
-		SDPSemantics: SDPSemanticsPlanB,
-	})
+	apc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsPlanB})
 	assert.NoError(t, err)
 
 	assert.NoError(t, apc.SetRemoteDescription(offer))
@@ -169,19 +143,13 @@ func TestSDPSemantics_PlanBAnswerSenders(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
 
-	opc, err := NewPeerConnection(Configuration{
-		SDPSemantics: SDPSemanticsPlanB,
-	})
+	opc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsPlanB})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionRecvonly,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionRecvonly,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
 
 	offer, err := opc.CreateOffer(nil)
@@ -189,9 +157,7 @@ func TestSDPSemantics_PlanBAnswerSenders(t *testing.T) {
 
 	assert.ObjectsAreEqual(getMdNames(offer.parsed), []string{"video", "audio", "data"})
 
-	apc, err := NewPeerConnection(Configuration{
-		SDPSemantics: SDPSemanticsPlanB,
-	})
+	apc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsPlanB})
 	assert.NoError(t, err)
 
 	video1, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeH264, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"}, "1", "1")
@@ -244,19 +210,13 @@ func TestSDPSemantics_UnifiedPlanWithFallback(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
 
-	opc, err := NewPeerConnection(Configuration{
-		SDPSemantics: SDPSemanticsPlanB,
-	})
+	opc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsPlanB})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionRecvonly,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
 
-	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionRecvonly,
-	})
+	_, err = opc.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
 
 	offer, err := opc.CreateOffer(nil)
@@ -264,9 +224,7 @@ func TestSDPSemantics_UnifiedPlanWithFallback(t *testing.T) {
 
 	assert.ObjectsAreEqual(getMdNames(offer.parsed), []string{"video", "audio", "data"})
 
-	apc, err := NewPeerConnection(Configuration{
-		SDPSemantics: SDPSemanticsUnifiedPlanWithFallback,
-	})
+	apc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsUnifiedPlanWithFallback})
 	assert.NoError(t, err)
 
 	video1, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeH264, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"}, "1", "1")
@@ -312,9 +270,10 @@ func TestSDPSemantics_UnifiedPlanWithFallback(t *testing.T) {
 		for ssrc := range ssrcMap {
 			ssrcList = append(ssrcList, ssrc)
 		}
+
 		return ssrcList
 	}
-	// Verify that each section has 2 SSRCs (one for each sender)
+	// Verify that each section has 2 SSRCs (one for each sender).
 	for _, section := range []string{"video", "audio"} {
 		for _, media := range answer.parsed.MediaDescriptions {
 			if media.MediaName.Media == section {
@@ -326,9 +285,11 @@ func TestSDPSemantics_UnifiedPlanWithFallback(t *testing.T) {
 	closePairNow(t, apc, opc)
 }
 
-// Assert that we can catch Remote SessionDescription that don't match our Semantics
+// Assert that we can catch Remote SessionDescription that don't match our Semantics.
 func TestSDPSemantics_SetRemoteDescription_Mismatch(t *testing.T) {
+	//nolint:lll
 	planBOffer := "v=0\r\no=- 4648475892259889561 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE video audio\r\na=ice-ufrag:1hhfzwf0ijpzm\r\na=ice-pwd:jm5puo2ab1op3vs59ca53bdk7s\r\na=fingerprint:sha-256 40:42:FB:47:87:52:BF:CB:EC:3A:DF:EB:06:DA:2D:B7:2F:59:42:10:23:7B:9D:4C:C9:58:DD:FF:A2:8F:17:67\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=setup:passive\r\na=mid:video\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:96 H264/90000\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 goog-remb\r\na=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\na=ssrc:1505338584 cname:10000000b5810aac\r\na=ssrc:1 cname:trackB\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=setup:passive\r\na=mid:audio\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=ssrc:697641945 cname:10000000b5810aac\r\n"
+	//nolint:lll
 	unifiedPlanOffer := "v=0\r\no=- 4648475892259889561 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\na=ice-ufrag:1hhfzwf0ijpzm\r\na=ice-pwd:jm5puo2ab1op3vs59ca53bdk7s\r\na=fingerprint:sha-256 40:42:FB:47:87:52:BF:CB:EC:3A:DF:EB:06:DA:2D:B7:2F:59:42:10:23:7B:9D:4C:C9:58:DD:FF:A2:8F:17:67\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=setup:passive\r\na=mid:0\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:96 H264/90000\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 goog-remb\r\na=fmtp:96 packetization-mode=1;profile-level-id=42e01f\r\na=ssrc:1505338584 cname:10000000b5810aac\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=setup:passive\r\na=mid:1\r\na=sendonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=ssrc:697641945 cname:10000000b5810aac\r\n"
 
 	report := test.CheckRoutines(t)
@@ -338,9 +299,7 @@ func TestSDPSemantics_SetRemoteDescription_Mismatch(t *testing.T) {
 	defer lim.Stop()
 
 	t.Run("PlanB", func(t *testing.T) {
-		pc, err := NewPeerConnection(Configuration{
-			SDPSemantics: SDPSemanticsUnifiedPlan,
-		})
+		pc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsUnifiedPlan})
 		assert.NoError(t, err)
 
 		err = pc.SetRemoteDescription(SessionDescription{SDP: planBOffer, Type: SDPTypeOffer})
@@ -353,9 +312,7 @@ func TestSDPSemantics_SetRemoteDescription_Mismatch(t *testing.T) {
 	})
 
 	t.Run("UnifiedPlan", func(t *testing.T) {
-		pc, err := NewPeerConnection(Configuration{
-			SDPSemantics: SDPSemanticsPlanB,
-		})
+		pc, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsPlanB})
 		assert.NoError(t, err)
 
 		err = pc.SetRemoteDescription(SessionDescription{SDP: unifiedPlanOffer, Type: SDPTypeOffer})

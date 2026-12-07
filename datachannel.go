@@ -1,31 +1,27 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
 import (
+	"crypto/rand"
 	"errors"
-	"fmt"
 	"io"
-	"math"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/pion/datachannel"
 	"github.com/pion/logging"
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
 )
 
-const dataChannelBufferSize = math.MaxUint16 // message size limit for Chromium
 var errSCTPNotEstablished = errors.New("SCTP not established")
 
 // DataChannel represents a WebRTC DataChannel
 // The DataChannel interface represents a network channel
-// which can be used for bidirectional peer-to-peer transfers of arbitrary data
+// which can be used for bidirectional peer-to-peer transfers of arbitrary data.
 type DataChannel struct {
 	mu sync.RWMutex
 
@@ -56,6 +52,7 @@ type DataChannel struct {
 	onOpenHandler       func()
 	dialHandlerOnce     sync.Once
 	onDialHandler       func()
+	closeHandlerOnce    sync.Once
 	onCloseHandler      func()
 	onBufferedAmountLow func()
 	onErrorHandler      func(error)
@@ -87,15 +84,19 @@ func (api *API) NewDataChannel(transport *SCTPTransport, params *DataChannelPara
 
 // newDataChannel is an internal constructor for the data channel used to
 // create the DataChannel object before the networking is set up.
-func (api *API) newDataChannel(params *DataChannelParameters, sctpTransport *SCTPTransport, log logging.LeveledLogger) (*DataChannel, error) {
+func (api *API) newDataChannel(
+	params *DataChannelParameters,
+	sctpTransport *SCTPTransport,
+	log logging.LeveledLogger,
+) (*DataChannel, error) {
 	// https://w3c.github.io/webrtc-pc/#peer-to-peer-data-api (Step #5)
 	if len(params.Label) > 65535 {
 		return nil, &rtcerr.TypeError{Err: ErrStringSizeLimit}
 	}
 
-	d := &DataChannel{
+	dataChannel := &DataChannel{
 		sctpTransport:     sctpTransport,
-		statsID:           fmt.Sprintf("DataChannel-%d", time.Now().UnixNano()),
+		statsID:           "DataChannel-" + rand.Text(),
 		label:             params.Label,
 		protocol:          params.Protocol,
 		negotiated:        params.Negotiated,
@@ -107,20 +108,21 @@ func (api *API) newDataChannel(params *DataChannelParameters, sctpTransport *SCT
 		log:               log,
 	}
 
-	d.setReadyState(DataChannelStateConnecting)
-	return d, nil
+	dataChannel.setReadyState(DataChannelStateConnecting)
+
+	return dataChannel, nil
 }
 
-// open opens the datachannel over the sctp transport
-func (d *DataChannel) open(sctpTransport *SCTPTransport) error {
-	association := sctpTransport.association()
-	if association == nil {
+// open opens the datachannel over the sctp transport.
+func (d *DataChannel) open(sctpTransport *SCTPTransport) error { //nolint:cyclop
+	if sctpTransport.association() == nil {
 		return errSCTPNotEstablished
 	}
 
 	d.mu.Lock()
 	if d.sctpTransport != nil { // already open
 		d.mu.Unlock()
+
 		return nil
 	}
 	d.sctpTransport = sctpTransport
@@ -161,30 +163,39 @@ func (d *DataChannel) open(sctpTransport *SCTPTransport) error {
 		LoggerFactory:        d.api.settingEngine.LoggerFactory,
 	}
 
-	if d.id == nil {
-		// avoid holding lock when generating ID, since id generation locks
-		d.mu.Unlock()
-		var dcID *uint16
-		err := d.sctpTransport.generateAndSetDataChannelID(d.sctpTransport.dtlsTransport.role(), &dcID)
-		if err != nil {
+	id := d.id
+	d.mu.Unlock()
+
+	if id == nil {
+		if err := sctpTransport.generateAndSetDataChannelID(sctpTransport.dtlsTransport.role(), d, &id); err != nil {
+			d.setReadyState(DataChannelStateClosed)
+
 			return err
 		}
-		d.mu.Lock()
-		d.id = dcID
 	}
-	dc, err := datachannel.Dial(association, *d.id, cfg)
+	stream, err := sctpTransport.openDataChannelStream(d, *id)
 	if err != nil {
-		d.mu.Unlock()
+		d.setReadyState(DataChannelStateClosed)
+
 		return err
+	}
+	dc, err := datachannel.Client(stream, cfg)
+	if err != nil {
+		d.setReadyState(DataChannelStateClosed)
+
+		return errors.Join(err, stream.Close())
 	}
 
 	// bufferedAmountLowThreshold and onBufferedAmountLow might be set earlier
+	d.mu.Lock()
+	d.id = id
 	dc.SetBufferedAmountLowThreshold(d.bufferedAmountLowThreshold)
 	dc.OnBufferedAmountLow(d.onBufferedAmountLow)
 	d.mu.Unlock()
 
 	d.onDial()
 	d.handleOpen(dc, false, d.negotiated)
+
 	return nil
 }
 
@@ -197,7 +208,7 @@ func (d *DataChannel) Transport() *SCTPTransport {
 }
 
 // After onOpen is complete check that the user called detach
-// and provide an error message if the call was missed
+// and provide an error message if the call was missed.
 func (d *DataChannel) checkDetachAfterOpen() {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -229,6 +240,7 @@ func (d *DataChannel) onOpen() {
 	handler := d.onOpenHandler
 	if d.isGracefulClosed {
 		d.mu.RUnlock()
+
 		return
 	}
 	d.mu.RUnlock()
@@ -242,7 +254,7 @@ func (d *DataChannel) onOpen() {
 }
 
 // OnDial sets an event handler which is invoked when the
-// peer has been dialed, but before said peer has responded
+// peer has been dialed, but before said peer has responded.
 func (d *DataChannel) OnDial(f func()) {
 	d.mu.Lock()
 	d.dialHandlerOnce = sync.Once{}
@@ -260,6 +272,7 @@ func (d *DataChannel) onDial() {
 	handler := d.onDialHandler
 	if d.isGracefulClosed {
 		d.mu.RUnlock()
+
 		return
 	}
 	d.mu.RUnlock()
@@ -277,8 +290,14 @@ func (d *DataChannel) onDial() {
 // prior to GracefulClose.
 func (d *DataChannel) OnClose(f func()) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.closeHandlerOnce = sync.Once{}
 	d.onCloseHandler = f
+	d.mu.Unlock()
+
+	if d.ReadyState() == DataChannelStateClosed {
+		// If the data channel is already closed, call the handler immediately.
+		go d.closeHandlerOnce.Do(f)
+	}
 }
 
 func (d *DataChannel) onClose() {
@@ -287,7 +306,7 @@ func (d *DataChannel) onClose() {
 	d.mu.RUnlock()
 
 	if handler != nil {
-		go handler()
+		go d.closeHandlerOnce.Do(handler)
 	}
 }
 
@@ -308,6 +327,7 @@ func (d *DataChannel) onMessage(msg DataChannelMessage) {
 	handler := d.onMessageHandler
 	if d.isGracefulClosed {
 		d.mu.RUnlock()
+
 		return
 	}
 	d.mu.RUnlock()
@@ -376,6 +396,7 @@ func (d *DataChannel) onError(err error) {
 	handler := d.onErrorHandler
 	if d.isGracefulClosed {
 		d.mu.RUnlock()
+
 		return
 	}
 	d.mu.RUnlock()
@@ -392,27 +413,47 @@ func (d *DataChannel) readLoop() {
 		d.mu.Unlock()
 		defer close(readLoopActive)
 	}()
-	buffer := make([]byte, dataChannelBufferSize)
+
+	maxMessageSize := int64(d.api.settingEngine.getSCTPMaxMessageSize())
+	buffer := make([]byte, min(sctpMaxMessageSizeUnsetValue, maxMessageSize))
 	for {
 		n, isString, err := d.dataChannel.ReadDataChannel(buffer)
-		if err != nil {
-			d.setReadyState(DataChannelStateClosed)
-			if !errors.Is(err, io.EOF) {
-				d.onError(err)
-			}
-			d.onClose()
-			return
+		if err == nil {
+			d.onMessage(DataChannelMessage{
+				Data:     append([]byte{}, buffer[:n]...),
+				IsString: isString,
+			})
+
+			continue
 		}
 
-		m := DataChannelMessage{Data: make([]byte, n), IsString: isString}
-		copy(m.Data, buffer[:n])
+		if errors.Is(err, io.ErrShortBuffer) {
+			// ReadDataChannel leaves a message queued when the buffer is too small.
+			if int64(len(buffer)) < maxMessageSize {
+				buffer = make([]byte, min(2*int64(len(buffer)), maxMessageSize))
 
-		// NB: Why was DataChannelMessage not passed as a pointer value?
-		d.onMessage(m) // nolint:staticcheck
+				continue
+			}
+
+			d.log.Errorf("Incoming DataChannel message larger than maximum message size %v", maxMessageSize)
+
+			// Reset the stream when the message exceeds the receive limit.
+			if closeErr := d.dataChannel.Close(); closeErr != nil {
+				d.log.Errorf("Failed to close DataChannel after oversized message %v", closeErr.Error())
+			}
+		}
+
+		d.setReadyState(DataChannelStateClosed)
+		if !errors.Is(err, io.EOF) {
+			d.onError(err)
+		}
+		d.onClose()
+
+		return
 	}
 }
 
-// Send sends the binary message to the DataChannel peer
+// Send sends the binary message to the DataChannel peer.
 func (d *DataChannel) Send(data []byte) error {
 	err := d.ensureOpen()
 	if err != nil {
@@ -420,10 +461,11 @@ func (d *DataChannel) Send(data []byte) error {
 	}
 
 	_, err = d.dataChannel.WriteDataChannel(data, false)
+
 	return err
 }
 
-// SendText sends the text message to the DataChannel peer
+// SendText sends the text message to the DataChannel peer.
 func (d *DataChannel) SendText(s string) error {
 	err := d.ensureOpen()
 	if err != nil {
@@ -431,15 +473,15 @@ func (d *DataChannel) SendText(s string) error {
 	}
 
 	_, err = d.dataChannel.WriteDataChannel([]byte(s), true)
+
 	return err
 }
 
 func (d *DataChannel) ensureOpen() error {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
 	if d.ReadyState() != DataChannelStateOpen {
 		return io.ErrClosedPipe
 	}
+
 	return nil
 }
 
@@ -465,11 +507,13 @@ func (d *DataChannel) DetachWithDeadline() (datachannel.ReadWriteCloserDeadliner
 
 	if !d.api.settingEngine.detach.DataChannels {
 		d.mu.Unlock()
+
 		return nil, errDetachNotEnabled
 	}
 
 	if d.dataChannel == nil {
 		d.mu.Unlock()
+
 		return nil, errDetachBeforeOpened
 	}
 
@@ -483,7 +527,7 @@ func (d *DataChannel) DetachWithDeadline() (datachannel.ReadWriteCloserDeadliner
 	d.sctpTransport.lock.Lock()
 	n := len(d.sctpTransport.dataChannels)
 	j := 0
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if d == d.sctpTransport.dataChannels[i] {
 			continue
 		}
@@ -616,6 +660,7 @@ func (d *DataChannel) ReadyState() DataChannelState {
 	if v, ok := d.readyState.Load().(DataChannelState); ok {
 		return v
 	}
+
 	return DataChannelState(0)
 }
 
@@ -636,6 +681,7 @@ func (d *DataChannel) BufferedAmount() uint64 {
 	if d.dataChannel == nil {
 		return 0
 	}
+
 	return d.dataChannel.BufferedAmount()
 }
 
@@ -652,6 +698,7 @@ func (d *DataChannel) BufferedAmountLowThreshold() uint64 {
 	if d.dataChannel == nil {
 		return d.bufferedAmountLowThreshold
 	}
+
 	return d.dataChannel.BufferedAmountLowThreshold()
 }
 
@@ -675,15 +722,30 @@ func (d *DataChannel) OnBufferedAmountLow(f func()) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	d.onBufferedAmountLow = f
+	onBufferedAmountLow := d.makeBufferedAmountLowHandler(f)
+	d.onBufferedAmountLow = onBufferedAmountLow
+
 	if d.dataChannel != nil {
-		d.dataChannel.OnBufferedAmountLow(f)
+		d.dataChannel.OnBufferedAmountLow(onBufferedAmountLow)
+	}
+}
+
+func (d *DataChannel) makeBufferedAmountLowHandler(f func()) func() {
+	return func() {
+		go func() {
+			if d.ReadyState() != DataChannelStateOpen {
+				return
+			}
+
+			f()
+		}()
 	}
 }
 
 func (d *DataChannel) getStatsID() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
 	return d.statsID
 }
 

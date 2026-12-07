@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build js && wasm
@@ -42,6 +42,12 @@ func main() {
 	sendChannel.OnClose(func() {
 		fmt.Println("sendChannel has closed")
 	})
+	sendChannel.OnClosing(func() {
+		fmt.Println("sendChannel is closing")
+	})
+	sendChannel.OnError(func(err error) {
+		fmt.Println("sendChannel error", err)
+	})
 	sendChannel.OnOpen(func() {
 		fmt.Println("sendChannel has opened")
 
@@ -76,7 +82,7 @@ func main() {
 	})
 
 	// Set up global callbacks which will be triggered on button clicks.
-	js.Global().Set("sendMessage", js.FuncOf(func(_ js.Value, _ []js.Value) interface{} {
+	js.Global().Set("sendMessage", js.FuncOf(func(_ js.Value, _ []js.Value) any {
 		go func() {
 			el := getElementByID("message")
 			message := el.Get("value").String()
@@ -90,7 +96,7 @@ func main() {
 		}()
 		return js.Undefined()
 	}))
-	js.Global().Set("startSession", js.FuncOf(func(_ js.Value, _ []js.Value) interface{} {
+	js.Global().Set("startSession", js.FuncOf(func(_ js.Value, _ []js.Value) any {
 		go func() {
 			el := getElementByID("remoteSessionDescription")
 			sd := el.Get("value").String()
@@ -107,7 +113,7 @@ func main() {
 		}()
 		return js.Undefined()
 	}))
-	js.Global().Set("copySDP", js.FuncOf(func(_ js.Value, _ []js.Value) interface{} {
+	js.Global().Set("copySDP", js.FuncOf(func(_ js.Value, _ []js.Value) any {
 		go func() {
 			defer func() {
 				if e := recover(); e != nil {

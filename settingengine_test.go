@@ -1,47 +1,40 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/pion/datachannel"
+	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
 	"github.com/pion/dtls/v3/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
-	"github.com/pion/stun/v3"
-	"github.com/pion/transport/v3/test"
+	"github.com/pion/stun/v4"
+	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/net/proxy"
 )
 
 func TestSetEphemeralUDPPortRange(t *testing.T) {
-	s := SettingEngine{}
-
-	if s.ephemeralUDP.PortMin != 0 ||
-		s.ephemeralUDP.PortMax != 0 {
-		t.Fatalf("SettingEngine defaults aren't as expected.")
-	}
+	settingEngine := SettingEngine{}
+	assert.Equal(t, uint16(0), settingEngine.ephemeralUDP.PortMin)
+	assert.Equal(t, uint16(0), settingEngine.ephemeralUDP.PortMax)
 
 	// set bad ephemeral ports
-	if err := s.SetEphemeralUDPPortRange(3000, 2999); err == nil {
-		t.Fatalf("Setting engine should fail bad ephemeral ports.")
-	}
+	assert.Error(t, settingEngine.SetEphemeralUDPPortRange(3000, 2999), "Setting engine should fail bad ephemeral ports")
 
-	if err := s.SetEphemeralUDPPortRange(3000, 4000); err != nil {
-		t.Fatalf("Setting engine failed valid port range: %s", err)
-	}
-
-	if s.ephemeralUDP.PortMin != 3000 ||
-		s.ephemeralUDP.PortMax != 4000 {
-		t.Fatalf("Setting engine ports do not reflect expected range")
-	}
+	assert.NoError(t, settingEngine.SetEphemeralUDPPortRange(3000, 4000))
+	assert.Equal(t, uint16(3000), settingEngine.ephemeralUDP.PortMin)
+	assert.Equal(t, uint16(4000), settingEngine.ephemeralUDP.PortMax)
 }
 
 func TestSetConnectionTimeout(t *testing.T) {
@@ -58,38 +51,124 @@ func TestSetConnectionTimeout(t *testing.T) {
 	assert.Equal(t, *s.timeout.ICEKeepaliveInterval, 3*time.Second)
 }
 
+func TestICERenomination(t *testing.T) {
+	t.Run("EnableWithDefaultGenerator", func(t *testing.T) {
+		s := SettingEngine{}
+		assert.NoError(t, s.SetICERenomination())
+
+		assert.True(t, s.renomination.enabled)
+		assert.NotNil(t, s.renomination.generator)
+		assert.Equal(t, uint32(1), s.renomination.generator())
+		assert.Equal(t, uint32(2), s.renomination.generator())
+	})
+
+	t.Run("AutomaticRenominationUsesExistingGenerator", func(t *testing.T) {
+		var calls uint32
+		settings := SettingEngine{}
+		customGen := func() uint32 {
+			calls++
+
+			return 100 + calls
+		}
+
+		interval := 2 * time.Second
+		assert.NoError(t, settings.SetICERenomination(WithRenominationGenerator(customGen), WithRenominationInterval(interval)))
+
+		assert.True(t, settings.renomination.enabled)
+		assert.True(t, settings.renomination.automatic)
+		if assert.NotNil(t, settings.renomination.automaticInterval) {
+			assert.Equal(t, interval, *settings.renomination.automaticInterval)
+		}
+		assert.Equal(t, uint32(101), settings.renomination.generator())
+	})
+
+	t.Run("AutomaticRenominationEnablesGenerator", func(t *testing.T) {
+		s := SettingEngine{}
+		assert.NoError(t, s.SetICERenomination())
+
+		assert.True(t, s.renomination.enabled)
+		assert.True(t, s.renomination.automatic)
+		assert.Nil(t, s.renomination.automaticInterval)
+		assert.NotNil(t, s.renomination.generator)
+	})
+
+	t.Run("CustomAttribute", func(t *testing.T) {
+		const customAttr = uint16(0x0042)
+
+		s := SettingEngine{}
+		assert.NoError(t, s.SetICERenomination(WithRenominationNominationAttribute(customAttr)))
+
+		assert.True(t, s.renomination.enabled)
+		if assert.NotNil(t, s.renomination.attributeType) {
+			assert.Equal(t, customAttr, *s.renomination.attributeType)
+		}
+	})
+
+	t.Run("InvalidInterval", func(t *testing.T) {
+		s := SettingEngine{}
+		assert.ErrorIs(t, s.SetICERenomination(WithRenominationInterval(0)), errInvalidRenominationInterval)
+		assert.ErrorIs(t, s.SetICERenomination(WithRenominationInterval(-1*time.Second)), errInvalidRenominationInterval)
+	})
+
+	t.Run("InvalidAttribute", func(t *testing.T) {
+		s := SettingEngine{}
+		assert.NoError(t, s.SetICERenomination(WithRenominationNominationAttribute(0x0000)))
+		if assert.NotNil(t, s.renomination.attributeType) {
+			assert.Equal(t, uint16(0x0000), *s.renomination.attributeType)
+		}
+	})
+}
+
 func TestDetachDataChannels(t *testing.T) {
 	s := SettingEngine{}
-
-	if s.detach.DataChannels {
-		t.Fatalf("SettingEngine defaults aren't as expected.")
-	}
+	assert.False(t, s.detach.DataChannels)
 
 	s.DetachDataChannels()
-
-	if !s.detach.DataChannels {
-		t.Fatalf("Failed to enable detached data channels.")
-	}
+	assert.True(t, s.detach.DataChannels, "Failed to enable detached data channels.")
 }
 
 func TestSetNAT1To1IPs(t *testing.T) {
-	s := SettingEngine{}
-	if s.candidates.NAT1To1IPs != nil {
-		t.Errorf("Invalid default value")
-	}
-	if s.candidates.NAT1To1IPCandidateType != 0 {
-		t.Errorf("Invalid default value")
-	}
+	settingEngine := SettingEngine{}
+	assert.Nil(t, settingEngine.candidates.NAT1To1IPs)
+	assert.Equal(t, ICECandidateType(0), settingEngine.candidates.NAT1To1IPCandidateType)
 
 	ips := []string{"1.2.3.4"}
 	typ := ICECandidateTypeHost
-	s.SetNAT1To1IPs(ips, typ)
-	if len(s.candidates.NAT1To1IPs) != 1 || s.candidates.NAT1To1IPs[0] != "1.2.3.4" {
-		t.Fatalf("Failed to set NAT1To1IPs")
-	}
-	if s.candidates.NAT1To1IPCandidateType != typ {
-		t.Fatalf("Failed to set NAT1To1IPCandidateType")
-	}
+	settingEngine.SetNAT1To1IPs(ips, typ)
+	assert.Equal(t, ips, settingEngine.candidates.NAT1To1IPs, "Failed to set NAT1To1IPs")
+	assert.Equal(t, typ, settingEngine.candidates.NAT1To1IPCandidateType, "Failed to set NAT1To1IPCandidateType")
+}
+
+func TestSettingEngine_SetICEAddressRewriteRules_EmptyClears(t *testing.T) {
+	se := SettingEngine{}
+	assert.Nil(t, se.candidates.addressRewriteRules)
+
+	assert.NoError(t, se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.1"}, AsCandidateType: ICECandidateTypeHost, Mode: ICEAddressRewriteReplace}))
+	assert.NotNil(t, se.candidates.addressRewriteRules)
+	assert.Len(t, se.candidates.addressRewriteRules, 1)
+
+	se.SetNAT1To1IPs([]string{"203.0.113.1"}, ICECandidateTypeHost)
+	assert.NoError(t, se.SetICEAddressRewriteRules())
+	assert.Nil(t, se.candidates.addressRewriteRules)
+
+	assert.ErrorIs(t, se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.2"}, AsCandidateType: ICECandidateTypeHost, Mode: ICEAddressRewriteReplace}), errAddressRewriteWithNAT1To1)
+}
+
+// ExampleSettingEngine_SetICEAddressRewriteRules_replaceHost demonstrates
+// replacing host candidates with a fixed public address using the rewrite API.
+func ExampleSettingEngine_SetICEAddressRewriteRules_replaceHost() {
+	var se SettingEngine
+
+	_ = se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.1"}, AsCandidateType: ICECandidateTypeHost, Mode: ICEAddressRewriteReplace})
+}
+
+// ExampleSettingEngine_SetICEAddressRewriteRules_appendSrflx demonstrates
+// appending a server reflexive candidate that advertises a public address while
+// still keeping the host candidate.
+func ExampleSettingEngine_SetICEAddressRewriteRules_appendSrflx() {
+	var se SettingEngine
+
+	_ = se.SetICEAddressRewriteRules(ICEAddressRewriteRule{External: []string{"198.51.100.2"}, AsCandidateType: ICECandidateTypeSrflx, Mode: ICEAddressRewriteAppend})
 }
 
 func TestSetAnsweringDTLSRole(t *testing.T) {
@@ -99,30 +178,23 @@ func TestSetAnsweringDTLSRole(t *testing.T) {
 }
 
 func TestSetReplayProtection(t *testing.T) {
-	s := SettingEngine{}
+	settingEngine := SettingEngine{}
 
-	if s.replayProtection.DTLS != nil ||
-		s.replayProtection.SRTP != nil ||
-		s.replayProtection.SRTCP != nil {
-		t.Fatalf("SettingEngine defaults aren't as expected.")
-	}
+	assert.Nil(t, settingEngine.replayProtection.DTLS)
+	assert.Nil(t, settingEngine.replayProtection.SRTP)
+	assert.Nil(t, settingEngine.replayProtection.SRTCP)
 
-	s.SetDTLSReplayProtectionWindow(128)
-	s.SetSRTPReplayProtectionWindow(64)
-	s.SetSRTCPReplayProtectionWindow(32)
+	settingEngine.SetDTLSReplayProtectionWindow(128)
+	settingEngine.SetSRTPReplayProtectionWindow(64)
+	settingEngine.SetSRTCPReplayProtectionWindow(32)
 
-	if s.replayProtection.DTLS == nil ||
-		*s.replayProtection.DTLS != 128 {
-		t.Errorf("Failed to set DTLS replay protection window")
-	}
-	if s.replayProtection.SRTP == nil ||
-		*s.replayProtection.SRTP != 64 {
-		t.Errorf("Failed to set SRTP replay protection window")
-	}
-	if s.replayProtection.SRTCP == nil ||
-		*s.replayProtection.SRTCP != 32 {
-		t.Errorf("Failed to set SRTCP replay protection window")
-	}
+	assert.NotNil(t, settingEngine.replayProtection.DTLS, "DTLS replay protection window should not be nil")
+	assert.Equal(t, uint(128), *settingEngine.replayProtection.DTLS, "Failed to set DTLS replay protection window")
+
+	assert.NotNil(t, settingEngine.replayProtection.SRTP, "SRTP replay protection window should not be nil")
+	assert.Equal(t, uint(64), *settingEngine.replayProtection.SRTP, "Failed to set SRTP replay protection window")
+	assert.NotNil(t, settingEngine.replayProtection.SRTCP, "SRTCP replay protection window should not be nil")
+	assert.Equal(t, uint(32), *settingEngine.replayProtection.SRTCP, "Failed to set SRTCP replay protection window")
 }
 
 func TestSettingEngine_SetICETCP(t *testing.T) {
@@ -130,9 +202,7 @@ func TestSettingEngine_SetICETCP(t *testing.T) {
 	defer report()
 
 	listener, err := net.ListenTCP("tcp", &net.TCPAddr{})
-	if err != nil {
-		panic(err)
-	}
+	assert.NoError(t, err)
 
 	defer func() {
 		_ = listener.Close()
@@ -152,10 +222,10 @@ func TestSettingEngine_SetICETCP(t *testing.T) {
 
 func TestSettingEngine_SetDisableMediaEngineCopy(t *testing.T) {
 	t.Run("Copy", func(t *testing.T) {
-		m := &MediaEngine{}
-		assert.NoError(t, m.RegisterDefaultCodecs())
+		mediaEngine := &MediaEngine{}
+		assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
 
-		api := NewAPI(WithMediaEngine(m))
+		api := NewAPI(WithMediaEngine(mediaEngine))
 
 		offerer, answerer, err := api.newPair(Configuration{})
 		assert.NoError(t, err)
@@ -166,8 +236,8 @@ func TestSettingEngine_SetDisableMediaEngineCopy(t *testing.T) {
 		assert.NoError(t, signalPair(offerer, answerer))
 
 		// Assert that the MediaEngine the user created isn't modified
-		assert.False(t, m.negotiatedVideo)
-		assert.Empty(t, m.negotiatedVideoCodecs)
+		assert.False(t, mediaEngine.negotiatedVideo)
+		assert.Empty(t, mediaEngine.negotiatedVideoCodecs)
 
 		// Assert that the internal MediaEngine is modified
 		assert.True(t, offerer.api.mediaEngine.negotiatedVideo)
@@ -190,13 +260,13 @@ func TestSettingEngine_SetDisableMediaEngineCopy(t *testing.T) {
 	})
 
 	t.Run("No Copy", func(t *testing.T) {
-		m := &MediaEngine{}
-		assert.NoError(t, m.RegisterDefaultCodecs())
+		mediaEngine := &MediaEngine{}
+		assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
 
 		s := SettingEngine{}
 		s.DisableMediaEngineCopy(true)
 
-		api := NewAPI(WithMediaEngine(m), WithSettingEngine(s))
+		api := NewAPI(WithMediaEngine(mediaEngine), WithSettingEngine(s))
 
 		offerer, answerer, err := api.newPair(Configuration{})
 		assert.NoError(t, err)
@@ -207,8 +277,8 @@ func TestSettingEngine_SetDisableMediaEngineCopy(t *testing.T) {
 		assert.NoError(t, signalPair(offerer, answerer))
 
 		// Assert that the user MediaEngine was modified, so no copy happened
-		assert.True(t, m.negotiatedVideo)
-		assert.NotEmpty(t, m.negotiatedVideoCodecs)
+		assert.True(t, mediaEngine.negotiatedVideo)
+		assert.NotEmpty(t, mediaEngine.negotiatedVideoCodecs)
 
 		closePairNow(t, offerer, answerer)
 
@@ -224,37 +294,24 @@ func TestSettingEngine_SetDisableMediaEngineCopy(t *testing.T) {
 }
 
 func TestSetDTLSRetransmissionInterval(t *testing.T) {
-	s := SettingEngine{}
+	settingEngine := SettingEngine{}
 
-	if s.dtls.retransmissionInterval != 0 {
-		t.Fatalf("SettingEngine defaults aren't as expected.")
-	}
+	assert.Equal(t, time.Duration(0), settingEngine.dtls.retransmissionInterval)
 
-	s.SetDTLSRetransmissionInterval(100 * time.Millisecond)
-	if s.dtls.retransmissionInterval == 0 ||
-		s.dtls.retransmissionInterval != 100*time.Millisecond {
-		t.Errorf("Failed to set DTLS retransmission interval")
-	}
+	settingEngine.SetDTLSRetransmissionInterval(100 * time.Millisecond)
+	assert.Equal(t, 100*time.Millisecond, settingEngine.dtls.retransmissionInterval, "Failed to set DTLS retransmission interval")
 
-	s.SetDTLSRetransmissionInterval(1 * time.Second)
-	if s.dtls.retransmissionInterval == 0 ||
-		s.dtls.retransmissionInterval != 1*time.Second {
-		t.Errorf("Failed to set DTLS retransmission interval")
-	}
+	settingEngine.SetDTLSRetransmissionInterval(1 * time.Second)
+	assert.Equal(t, 1*time.Second, settingEngine.dtls.retransmissionInterval, "Failed to set DTLS retransmission interval")
 }
 
 func TestSetDTLSEllipticCurves(t *testing.T) {
 	s := SettingEngine{}
-
-	if len(s.dtls.ellipticCurves) != 0 {
-		t.Fatalf("SettingEngine defaults aren't as expected.")
-	}
+	assert.Empty(t, s.dtls.ellipticCurves)
 
 	s.SetDTLSEllipticCurves(elliptic.P256)
-	if len(s.dtls.ellipticCurves) == 0 ||
-		s.dtls.ellipticCurves[0] != elliptic.P256 {
-		t.Errorf("Failed to set DTLS elliptic curves")
-	}
+	assert.NotEmpty(t, s.dtls.ellipticCurves, "Failed to set DTLS elliptic curves")
+	assert.Equal(t, elliptic.P256, s.dtls.ellipticCurves[0])
 }
 
 func TestSetDTLSHandShakeTimeout(*testing.T) {
@@ -283,12 +340,32 @@ func TestSetSCTPRTOMax(t *testing.T) {
 	assert.Equal(t, expSize, s.sctp.rtoMax)
 }
 
+func TestSetSCTPRTOMin(t *testing.T) {
+	s := SettingEngine{}
+	assert.Equal(t, time.Duration(0), s.sctp.rtoMin)
+
+	expMin := 300 * time.Millisecond
+	s.SetSCTPRTOMin(expMin)
+	assert.Equal(t, expMin, s.sctp.rtoMin)
+}
+
+func TestSetICEUseCandidateCheckPriority(t *testing.T) {
+	settingEngine := SettingEngine{}
+	assert.False(t, settingEngine.iceUseCandidateCheckPriority)
+
+	settingEngine.SetICEUseCandidateCheckPriority(true)
+	assert.True(t, settingEngine.iceUseCandidateCheckPriority)
+
+	settingEngine.SetICEUseCandidateCheckPriority(false)
+	assert.False(t, settingEngine.iceUseCandidateCheckPriority)
+}
+
 func TestSetICEBindingRequestHandler(t *testing.T) {
 	seenICEControlled, seenICEControlledCancel := context.WithCancel(context.Background())
 	seenICEControlling, seenICEControllingCancel := context.WithCancel(context.Background())
 
-	s := SettingEngine{}
-	s.SetICEBindingRequestHandler(func(m *stun.Message, _, _ ice.Candidate, _ *ice.CandidatePair) bool {
+	settingEngine := SettingEngine{}
+	settingEngine.SetICEBindingRequestHandler(func(m *stun.Message, _, _ ice.Candidate, _ *ice.CandidatePair) bool {
 		for _, a := range m.Attributes {
 			switch a.Type {
 			case stun.AttrICEControlled:
@@ -302,7 +379,7 @@ func TestSetICEBindingRequestHandler(t *testing.T) {
 		return false
 	})
 
-	pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(s)).newPair(Configuration{})
+	pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(settingEngine)).newPair(Configuration{})
 	assert.NoError(t, err)
 
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
@@ -313,33 +390,25 @@ func TestSetICEBindingRequestHandler(t *testing.T) {
 }
 
 func TestSetHooks(t *testing.T) {
-	s := SettingEngine{}
+	settingEngine := SettingEngine{}
 
-	if s.dtls.clientHelloMessageHook != nil ||
-		s.dtls.serverHelloMessageHook != nil ||
-		s.dtls.certificateRequestMessageHook != nil {
-		t.Fatalf("SettingEngine defaults aren't as expected.")
-	}
+	assert.Nil(t, settingEngine.dtls.clientHelloMessageHook)
+	assert.Nil(t, settingEngine.dtls.serverHelloMessageHook)
+	assert.Nil(t, settingEngine.dtls.certificateRequestMessageHook)
 
-	s.SetDTLSClientHelloMessageHook(func(msg handshake.MessageClientHello) handshake.Message {
+	settingEngine.SetDTLSClientHelloMessageHook(func(msg handshake.MessageClientHello) handshake.Message {
 		return &msg
 	})
-	s.SetDTLSServerHelloMessageHook(func(msg handshake.MessageServerHello) handshake.Message {
+	settingEngine.SetDTLSServerHelloMessageHook(func(msg handshake.MessageServerHello) handshake.Message {
 		return &msg
 	})
-	s.SetDTLSCertificateRequestMessageHook(func(msg handshake.MessageCertificateRequest) handshake.Message {
+	settingEngine.SetDTLSCertificateRequestMessageHook(func(msg handshake.MessageCertificateRequest) handshake.Message {
 		return &msg
 	})
 
-	if s.dtls.clientHelloMessageHook == nil {
-		t.Errorf("Failed to set DTLS Client Hello Hook")
-	}
-	if s.dtls.serverHelloMessageHook == nil {
-		t.Errorf("Failed to set DTLS Server Hello Hook")
-	}
-	if s.dtls.certificateRequestMessageHook == nil {
-		t.Errorf("Failed to set DTLS Certificate Request Hook")
-	}
+	assert.NotNil(t, settingEngine.dtls.clientHelloMessageHook, "Failed to set DTLS Client Hello Hook")
+	assert.NotNil(t, settingEngine.dtls.serverHelloMessageHook, "Failed to set DTLS Server Hello Hook")
+	assert.NotNil(t, settingEngine.dtls.certificateRequestMessageHook, "Failed to set DTLS Certificate Request Hook")
 }
 
 func TestSetFireOnTrackBeforeFirstRTP(t *testing.T) {
@@ -349,22 +418,16 @@ func TestSetFireOnTrackBeforeFirstRTP(t *testing.T) {
 	report := test.CheckRoutines(t)
 	defer report()
 
-	s := SettingEngine{}
-	s.SetFireOnTrackBeforeFirstRTP(true)
+	settingEngine := SettingEngine{}
+	settingEngine.SetFireOnTrackBeforeFirstRTP(true)
 
 	mediaEngineOne := &MediaEngine{}
-	assert.NoError(t, mediaEngineOne.RegisterCodec(RTPCodecParameters{
-		RTPCodecCapability: RTPCodecCapability{MimeType: "video/VP8", ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil},
-		PayloadType:        100,
-	}, RTPCodecTypeVideo))
+	assert.NoError(t, mediaEngineOne.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: "video/VP8", ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 100}, RTPCodecTypeVideo))
 
 	mediaEngineTwo := &MediaEngine{}
-	assert.NoError(t, mediaEngineTwo.RegisterCodec(RTPCodecParameters{
-		RTPCodecCapability: RTPCodecCapability{MimeType: "video/VP8", ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil},
-		PayloadType:        200,
-	}, RTPCodecTypeVideo))
+	assert.NoError(t, mediaEngineTwo.RegisterCodec(RTPCodecParameters{RTPCodecCapability: RTPCodecCapability{MimeType: "video/VP8", ClockRate: 90000, Channels: 0, SDPFmtpLine: "", RTCPFeedback: nil}, PayloadType: 200}, RTPCodecTypeVideo))
 
-	offerer, err := NewAPI(WithMediaEngine(mediaEngineOne), WithSettingEngine(s)).NewPeerConnection(Configuration{})
+	offerer, err := NewAPI(WithMediaEngine(mediaEngineOne), WithSettingEngine(settingEngine)).NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
 	answerer, err := NewAPI(WithMediaEngine(mediaEngineTwo)).NewPeerConnection(Configuration{})
@@ -391,7 +454,7 @@ func TestSetFireOnTrackBeforeFirstRTP(t *testing.T) {
 
 	assert.NoError(t, signalPair(offerer, answerer))
 
-	sendVideoUntilDone(onTrackFired.Done(), t, []*TrackLocalStaticSample{track})
+	sendVideoUntilDone(t, onTrackFired.Done(), []*TrackLocalStaticSample{track})
 
 	closePairNow(t, offerer, answerer)
 }
@@ -411,7 +474,7 @@ func TestDisableCloseByDTLS(t *testing.T) {
 
 	assert.NoError(t, signalPair(offer, answer))
 
-	untilConnectionState(PeerConnectionStateConnected, offer, answer).Wait()
+	<-untilConnectionState(PeerConnectionStateConnected, offer, answer)
 	assert.NoError(t, answer.Close())
 
 	time.Sleep(time.Second)
@@ -444,14 +507,14 @@ func TestEnableDataChannelBlockWrite(t *testing.T) {
 	})
 
 	assert.NoError(t, signalPair(offer, answer))
-	untilConnectionState(PeerConnectionStateConnected, offer, answer).Wait()
+	<-untilConnectionState(PeerConnectionStateConnected, offer, answer)
 
 	// write should block and return deadline exceeded since the receiver is not reading
 	// and the buffer size is 1500 bytes
 	rawDC := <-detachChan
 	assert.NoError(t, rawDC.SetWriteDeadline(time.Now().Add(time.Second)))
 	buf := make([]byte, 1000)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		_, err = rawDC.Write(buf)
 		if err != nil {
 			break
@@ -459,4 +522,171 @@ func TestEnableDataChannelBlockWrite(t *testing.T) {
 	}
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	closePairNow(t, offer, answer)
+}
+
+func TestSettingEngine_getReceiveMTU_Custom(t *testing.T) {
+	var se SettingEngine
+	se.SetReceiveMTU(1234)
+
+	got := se.getReceiveMTU()
+	assert.Equal(t, uint(1234), got)
+}
+
+func TestSettingEngine_ICEAcceptanceAndSTUNSetters(t *testing.T) {
+	var se SettingEngine
+
+	host := 10 * time.Millisecond
+	srflx := 20 * time.Millisecond
+	prflx := 30 * time.Millisecond
+	relay := 40 * time.Millisecond
+	stun := 50 * time.Millisecond
+
+	se.SetHostAcceptanceMinWait(host)
+	se.SetSrflxAcceptanceMinWait(srflx)
+	se.SetPrflxAcceptanceMinWait(prflx)
+	se.SetRelayAcceptanceMinWait(relay)
+	se.SetSTUNGatherTimeout(stun)
+
+	assert.NotNil(t, se.timeout.ICEHostAcceptanceMinWait)
+	assert.NotNil(t, se.timeout.ICESrflxAcceptanceMinWait)
+	assert.NotNil(t, se.timeout.ICEPrflxAcceptanceMinWait)
+	assert.NotNil(t, se.timeout.ICERelayAcceptanceMinWait)
+	assert.NotNil(t, se.timeout.ICESTUNGatherTimeout)
+
+	assert.Equal(t, host, *se.timeout.ICEHostAcceptanceMinWait)
+	assert.Equal(t, srflx, *se.timeout.ICESrflxAcceptanceMinWait)
+	assert.Equal(t, prflx, *se.timeout.ICEPrflxAcceptanceMinWait)
+	assert.Equal(t, relay, *se.timeout.ICERelayAcceptanceMinWait)
+	assert.Equal(t, stun, *se.timeout.ICESTUNGatherTimeout)
+}
+
+func TestSettingEngine_CandidateFiltersAndNetworkTypes(t *testing.T) {
+	var se SettingEngine
+
+	nts := []NetworkType{NetworkTypeUDP4, NetworkTypeUDP6}
+	se.SetNetworkTypes(nts)
+	assert.Equal(t, nts, se.candidates.ICENetworkTypes)
+
+	ifFilter := func(name string) bool { return name == "eth0" }
+	ipFilter := func(ip net.IP) bool { return ip.IsLoopback() }
+	remoteIPFilter := func(ip net.IP) bool { return ip.IsPrivate() }
+
+	se.SetInterfaceFilter(ifFilter)
+	se.SetIPFilter(ipFilter)
+	se.SetRemoteIPFilter(remoteIPFilter)
+	se.SetIncludeLoopbackCandidate(true)
+
+	assert.NotNil(t, se.candidates.InterfaceFilter)
+	assert.NotNil(t, se.candidates.IPFilter)
+	assert.NotNil(t, se.candidates.RemoteIPFilter)
+	assert.True(t, se.candidates.InterfaceFilter("eth0"))
+	assert.False(t, se.candidates.InterfaceFilter("wlan0"))
+	assert.True(t, se.candidates.IPFilter(net.IPv4(127, 0, 0, 1)))
+	assert.True(t, se.candidates.RemoteIPFilter(net.IPv4(10, 0, 0, 1)))
+	assert.False(t, se.candidates.RemoteIPFilter(net.IPv4(8, 8, 8, 8)))
+	assert.True(t, se.candidates.IncludeLoopbackCandidate)
+}
+
+func TestSettingEngine_MDNSAndCredentialsAndFingerprint(t *testing.T) {
+	var se SettingEngine
+
+	se.SetMulticastDNSHostName("host.local.")
+	se.SetICECredentials("ufrag123", "pwd456")
+	se.DisableCertificateFingerprintVerification(true)
+
+	assert.Equal(t, "host.local.", se.candidates.MulticastDNSHostName)
+	assert.Equal(t, "ufrag123", se.candidates.UsernameFragment)
+	assert.Equal(t, "pwd456", se.candidates.Password)
+	assert.True(t, se.disableCertificateFingerprintVerification)
+}
+
+func TestSettingEngine_UDPMuxProxyBindingAndTCPFlags(t *testing.T) {
+	var se SettingEngine
+
+	var mux ice.UDPMux
+	se.SetICEUDPMux(mux)
+	assert.Equal(t, mux, se.iceUDPMux)
+
+	se.SetICEProxyDialer(proxy.Direct)
+	assert.Equal(t, proxy.Direct, se.iceProxyDialer)
+
+	var maxReq uint16 = 77
+	se.SetICEMaxBindingRequests(maxReq)
+	assert.NotNil(t, se.iceMaxBindingRequests)
+	assert.Equal(t, maxReq, *se.iceMaxBindingRequests)
+
+	se.DisableActiveTCP(true)
+	assert.True(t, se.iceDisableActiveTCP)
+}
+
+func TestSettingEngine_MediaEngineAndMTUFlags(t *testing.T) {
+	var se SettingEngine
+
+	se.DisableMediaEngineMultipleCodecs(true)
+	assert.True(t, se.disableMediaEngineMultipleCodecs)
+
+	se.SetReceiveMTU(1337)
+	assert.Equal(t, uint(1337), se.receiveMTU)
+}
+
+func TestSettingEngine_DTLSSetters(t *testing.T) {
+	var se SettingEngine
+
+	se.SetDTLSInsecureSkipHelloVerify(true)
+	se.SetDTLSDisableInsecureSkipVerify(true)
+	se.SetDTLSExtendedMasterSecret(dtls.RequireExtendedMasterSecret)
+
+	auth := dtls.RequireAnyClientCert
+	se.SetDTLSClientAuth(auth)
+
+	clientCAs := x509.NewCertPool()
+	rootCAs := x509.NewCertPool()
+	var keyBuf bytes.Buffer
+
+	se.SetDTLSClientCAs(clientCAs)
+	se.SetDTLSRootCAs(rootCAs)
+	se.SetDTLSKeyLogWriter(&keyBuf)
+	se.SetDTLSCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+	se.SetDTLSSupportedProtocols("webrtc")
+
+	called := false
+	se.SetDTLSCustomerCipherSuites(func() []dtls.CipherSuite {
+		called = true
+
+		return nil
+	})
+
+	assert.True(t, se.dtls.insecureSkipHelloVerify)
+	assert.True(t, se.dtls.disableInsecureSkipVerify)
+	assert.Equal(t, dtls.RequireExtendedMasterSecret, se.dtls.extendedMasterSecret)
+	assert.NotNil(t, se.dtls.clientAuth)
+	assert.Equal(t, auth, *se.dtls.clientAuth)
+	assert.Equal(t, clientCAs, se.dtls.clientCAs)
+	assert.Equal(t, rootCAs, se.dtls.rootCAs)
+	_, _ = se.dtls.keyLogWriter.Write([]byte("test"))
+	assert.NotZero(t, keyBuf.Len())
+	assert.Equal(t, []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}, se.dtls.cipherSuites)
+	_ = se.dtls.customCipherSuites()
+	assert.Equal(t, []string{"webrtc"}, se.dtls.supportedProtocols)
+	assert.True(t, called)
+}
+
+func TestSettingEngine_SCTPSetters(t *testing.T) {
+	var se SettingEngine
+
+	se.EnableSCTPZeroChecksum(true)
+	se.SetSCTPMinCwnd(11)
+	se.SetSCTPFastRtxWnd(22)
+	se.SetSCTPCwndCAStep(33)
+
+	assert.True(t, se.sctp.enableZeroChecksum)
+	assert.Equal(t, uint32(11), se.sctp.minCwnd)
+	assert.Equal(t, uint32(22), se.sctp.fastRtxWnd)
+	assert.Equal(t, uint32(33), se.sctp.cwndCAStep)
+}
+
+func TestSettingEngine_HandleUndeclaredSSRCWithoutAnswer(t *testing.T) {
+	var se SettingEngine
+	se.SetHandleUndeclaredSSRCWithoutAnswer(true)
+	assert.True(t, se.handleUndeclaredSSRCWithoutAnswer)
 }

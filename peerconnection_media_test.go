@@ -1,8 +1,7 @@
-// SPDX-FileCopyrightText: 2023 The Pion community <https://pion.ly>
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
 //go:build !js
-// +build !js
 
 package webrtc
 
@@ -10,10 +9,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"regexp"
 	"strings"
 	"sync"
@@ -21,12 +20,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/interceptor"
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/transport/v3/test"
-	"github.com/pion/transport/v3/vnet"
+	"github.com/pion/transport/v5/test"
+	"github.com/pion/transport/v5/vnet"
+	"github.com/pion/webrtc/v4/internal/fmtp"
 	"github.com/pion/webrtc/v4/internal/util"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/stretchr/testify/assert"
@@ -45,7 +47,7 @@ Integration test for bi-directional peers
 This asserts we can send RTP and RTCP both ways, and blocks until
 each side gets something (and asserts payload contents)
 */
-// nolint: gocyclo
+//nolint:cyclop
 func TestPeerConnection_Media_Sample(t *testing.T) {
 	const (
 		expectedTrackID  = "video"
@@ -59,9 +61,7 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	awaitRTPRecv := make(chan bool)
 	awaitRTPRecvClosed := make(chan bool)
@@ -74,15 +74,18 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 	awaitRTCPReceiverSend := make(chan error)
 
 	trackMetadataValid := make(chan error)
+	peerConnectionConnected := make(chan struct{})
 
 	pcAnswer.OnTrack(func(track *TrackRemote, receiver *RTPReceiver) {
 		if track.ID() != expectedTrackID {
 			trackMetadataValid <- fmt.Errorf("%w: expected(%s) actual(%s)", errIncomingTrackIDInvalid, expectedTrackID, track.ID())
+
 			return
 		}
 
 		if track.StreamID() != expectedStreamID {
 			trackMetadataValid <- fmt.Errorf("%w: expected(%s) actual(%s)", errIncomingTrackLabelInvalid, expectedStreamID, track.StreamID())
+
 			return
 		}
 		close(trackMetadataValid)
@@ -92,12 +95,14 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 				time.Sleep(time.Millisecond * 100)
 				if routineErr := pcAnswer.WriteRTCP([]rtcp.Packet{&rtcp.RapidResynchronizationRequest{SenderSSRC: uint32(track.SSRC()), MediaSSRC: uint32(track.SSRC())}}); routineErr != nil {
 					awaitRTCPReceiverSend <- routineErr
+
 					return
 				}
 
 				select {
 				case <-awaitRTCPSenderRecv:
 					close(awaitRTCPReceiverSend)
+
 					return
 				default:
 				}
@@ -118,8 +123,13 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 			p, _, routineErr := track.ReadRTP()
 			if routineErr != nil {
 				close(awaitRTPRecvClosed)
+
 				return
-			} else if bytes.Equal(p.Payload, []byte{0x10, 0x00}) && !haveClosedAwaitRTPRecv {
+			}
+
+			var vp8Packet codecs.VP8Packet
+			payload, decodeErr := vp8Packet.Unmarshal(p.Payload)
+			if assert.NoError(t, decodeErr) && bytes.Equal(payload, []byte{0x00}) && !haveClosedAwaitRTPRecv {
 				haveClosedAwaitRTPRecv = true
 				close(awaitRTPRecv)
 			}
@@ -127,27 +137,32 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 	})
 
 	vp8Track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, expectedTrackID, expectedStreamID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 	sender, err := pcOffer.AddTrack(vp8Track)
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
+
+	// Wait for PeerConnection to be fully connected (DTLS + SRTP ready)
+	pcOffer.OnConnectionStateChange(func(state PeerConnectionState) {
+		if state == PeerConnectionStateConnected {
+			close(peerConnectionConnected)
+		}
+	})
 
 	go func() {
+		// Wait for DTLS/SRTP to be ready before sending media
+		<-peerConnectionConnected
+
 		for {
 			time.Sleep(time.Millisecond * 100)
-			if pcOffer.ICEConnectionState() != ICEConnectionStateConnected {
-				continue
-			}
 			if routineErr := vp8Track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second}); routineErr != nil {
+				//nolint:forbidigo // not a test failure
 				fmt.Println(routineErr)
 			}
 
 			select {
 			case <-awaitRTPRecv:
 				close(awaitRTPSend)
+
 				return
 			default:
 			}
@@ -157,6 +172,7 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 	go func() {
 		parameters := sender.GetParameters()
 
+		<-awaitRTPSend
 		for {
 			time.Sleep(time.Millisecond * 100)
 			if routineErr := pcOffer.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{SenderSSRC: uint32(parameters.Encodings[0].SSRC), MediaSSRC: uint32(parameters.Encodings[0].SSRC)}}); routineErr != nil {
@@ -166,6 +182,7 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 			select {
 			case <-awaitRTCPReceiverRecv:
 				close(awaitRTCPSenderSend)
+
 				return
 			default:
 			}
@@ -181,36 +198,32 @@ func TestPeerConnection_Media_Sample(t *testing.T) {
 	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
 	err, ok := <-trackMetadataValid
-	if ok {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
+	assert.False(t, ok)
 
 	<-awaitRTPRecv
 	<-awaitRTPSend
 
 	<-awaitRTCPSenderRecv
-	if err, ok = <-awaitRTCPSenderSend; ok {
-		t.Fatal(err)
-	}
+	err, ok = <-awaitRTCPSenderSend
+	assert.NoError(t, err)
+	assert.False(t, ok)
 
 	<-awaitRTCPReceiverRecv
-	if err, ok = <-awaitRTCPReceiverSend; ok {
-		t.Fatal(err)
-	}
+	err, ok = <-awaitRTCPReceiverSend
+	assert.NoError(t, err)
+	assert.False(t, ok)
 
 	closePairNow(t, pcOffer, pcAnswer)
 	<-awaitRTPRecvClosed
 }
 
-/*
-PeerConnection should be able to be torn down at anytime
-This test adds an input track and asserts
-
-* OnTrack doesn't fire since no video packets will arrive
-* No goroutine leaks
-* No deadlocks on shutdown
-*/
-func TestPeerConnection_Media_Shutdown(t *testing.T) {
+// PeerConnection should be able to be torn down at anytime
+// This test adds an input track and asserts
+// OnTrack doesn't fire since no video packets will arrive
+// No goroutine leaks
+// No deadlocks on shutdown.
+func TestPeerConnection_Media_Shutdown(t *testing.T) { //nolint:cyclop
 	iceCompleteAnswer := make(chan struct{})
 	iceCompleteOffer := make(chan struct{})
 
@@ -221,35 +234,24 @@ func TestPeerConnection_Media_Shutdown(t *testing.T) {
 	defer report()
 
 	pcOffer, pcAnswer, err := newPair()
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	_, err = pcOffer.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	_, err = pcAnswer.AddTransceiverFromKind(RTPCodecTypeAudio, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	opusTrack, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeOpus}, "audio", "pion1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	vp8Track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2")
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
-	if _, err = pcOffer.AddTrack(opusTrack); err != nil {
-		t.Fatal(err)
-	} else if _, err = pcAnswer.AddTrack(vp8Track); err != nil {
-		t.Fatal(err)
-	}
+	_, err = pcOffer.AddTrack(opusTrack)
+	assert.NoError(t, err)
+	_, err = pcAnswer.AddTrack(vp8Track)
+	assert.NoError(t, err)
 
 	var onTrackFiredLock sync.Mutex
 	onTrackFired := false
@@ -272,45 +274,33 @@ func TestPeerConnection_Media_Shutdown(t *testing.T) {
 	})
 
 	err = signalPair(pcOffer, pcAnswer)
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 	<-iceCompleteAnswer
 	<-iceCompleteOffer
 
 	// Each PeerConnection should have one sender, one receiver and one transceiver
 	for _, pc := range []*PeerConnection{pcOffer, pcAnswer} {
 		senders := pc.GetSenders()
-		if len(senders) != 1 {
-			t.Errorf("Each PeerConnection should have one RTPSender, we have %d", len(senders))
-		}
+		assert.Len(t, senders, 1, "Each PeerConnection should have one RTPSender")
 
 		receivers := pc.GetReceivers()
-		if len(receivers) != 2 {
-			t.Errorf("Each PeerConnection should have two RTPReceivers, we have %d", len(receivers))
-		}
+		assert.Len(t, receivers, 2, "Each PeerConnection should have two RTPReceivers")
 
 		transceivers := pc.GetTransceivers()
-		if len(transceivers) != 2 {
-			t.Errorf("Each PeerConnection should have two RTPTransceivers, we have %d", len(transceivers))
-		}
+		assert.Len(t, transceivers, 2, "Each PeerConnection should have two RTPTransceivers")
 	}
 
 	closePairNow(t, pcOffer, pcAnswer)
 
 	onTrackFiredLock.Lock()
-	if onTrackFired {
-		t.Fatalf("PeerConnection OnTrack fired even though we got no packets")
-	}
+	assert.False(t, onTrackFired, "PeerConnection OnTrack fired even though we got no packets")
 	onTrackFiredLock.Unlock()
 }
 
-/*
-Integration test for behavior around media and disconnected peers
+// Integration test for behavior around media and disconnected peers
+// Sending RTP and RTCP to a disconnected Peer shouldn't return an error.
 
-* Sending RTP and RTCP to a disconnected Peer shouldn't return an error
-*/
-func TestPeerConnection_Media_Disconnected(t *testing.T) {
+func TestPeerConnection_Media_Disconnected(t *testing.T) { //nolint:cyclop
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
 
@@ -320,28 +310,24 @@ func TestPeerConnection_Media_Disconnected(t *testing.T) {
 	s := SettingEngine{}
 	s.SetICETimeouts(time.Second/2, time.Second/2, time.Second/8)
 
-	m := &MediaEngine{}
-	assert.NoError(t, m.RegisterDefaultCodecs())
+	mediaEngine := &MediaEngine{}
+	assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
 
 	pcOffer, pcAnswer, wan := createVNetPair(t, nil)
 
-	keepPackets := &atomicBool{}
-	keepPackets.set(true)
+	keepPackets := &atomic.Bool{}
+	keepPackets.Store(true)
 
 	// Add a filter that monitors the traffic on the router
 	wan.AddChunkFilter(func(vnet.Chunk) bool {
-		return keepPackets.get()
+		return keepPackets.Load()
 	})
 
 	vp8Track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2")
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	vp8Sender, err := pcOffer.AddTrack(vp8Track)
-	if err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, err)
 
 	haveDisconnected := make(chan error)
 	pcOffer.OnICEConnectionStateChange(func(iceState ICEConnectionState) {
@@ -359,24 +345,20 @@ func TestPeerConnection_Media_Disconnected(t *testing.T) {
 				time.Sleep(time.Second)
 			}
 
-			keepPackets.set(false)
+			keepPackets.Store(false)
 		}
 	})
 
-	if err = signalPair(pcOffer, pcAnswer); err != nil {
-		t.Fatal(err)
-	}
+	assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
 	err, ok := <-haveDisconnected
-	if ok {
-		t.Fatal(err)
-	}
+	assert.False(t, ok)
+	assert.NoError(t, err)
 	for i := 0; i <= 5; i++ {
-		if rtpErr := vp8Track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second}); rtpErr != nil {
-			t.Fatal(rtpErr)
-		} else if rtcpErr := pcOffer.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: 0}}); rtcpErr != nil {
-			t.Fatal(rtcpErr)
-		}
+		err = vp8Track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second})
+		assert.NoError(t, err)
+		err = pcOffer.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: 0}})
+		assert.NoError(t, err)
 	}
 
 	assert.NoError(t, wan.Stop())
@@ -385,16 +367,16 @@ func TestPeerConnection_Media_Disconnected(t *testing.T) {
 
 type undeclaredSsrcLogger struct{ unhandledSimulcastError chan struct{} }
 
-func (u *undeclaredSsrcLogger) Trace(string)                  {}
-func (u *undeclaredSsrcLogger) Tracef(string, ...interface{}) {}
-func (u *undeclaredSsrcLogger) Debug(string)                  {}
-func (u *undeclaredSsrcLogger) Debugf(string, ...interface{}) {}
-func (u *undeclaredSsrcLogger) Info(string)                   {}
-func (u *undeclaredSsrcLogger) Infof(string, ...interface{})  {}
-func (u *undeclaredSsrcLogger) Warn(string)                   {}
-func (u *undeclaredSsrcLogger) Warnf(string, ...interface{})  {}
-func (u *undeclaredSsrcLogger) Error(string)                  {}
-func (u *undeclaredSsrcLogger) Errorf(format string, _ ...interface{}) {
+func (u *undeclaredSsrcLogger) Trace(string)          {}
+func (u *undeclaredSsrcLogger) Tracef(string, ...any) {}
+func (u *undeclaredSsrcLogger) Debug(string)          {}
+func (u *undeclaredSsrcLogger) Debugf(string, ...any) {}
+func (u *undeclaredSsrcLogger) Info(string)           {}
+func (u *undeclaredSsrcLogger) Infof(string, ...any)  {}
+func (u *undeclaredSsrcLogger) Warn(string)           {}
+func (u *undeclaredSsrcLogger) Warnf(string, ...any)  {}
+func (u *undeclaredSsrcLogger) Error(string)          {}
+func (u *undeclaredSsrcLogger) Errorf(format string, _ ...any) {
 	if format == incomingUnhandledRTPSsrc {
 		close(u.unhandledSimulcastError)
 	}
@@ -406,7 +388,7 @@ func (u *undeclaredSsrcLoggerFactory) NewLogger(string) logging.LeveledLogger {
 	return &undeclaredSsrcLogger{u.unhandledSimulcastError}
 }
 
-// Filter SSRC lines
+// Filter SSRC lines.
 func filterSsrc(offer string) (filteredSDP string) {
 	scanner := bufio.NewScanner(strings.NewReader(offer))
 	for scanner.Scan() {
@@ -417,11 +399,26 @@ func filterSsrc(offer string) (filteredSDP string) {
 
 		filteredSDP += l + "\n"
 	}
+
+	return
+}
+
+func filterSDPExtensions(offer string) (filteredSDP string) {
+	scanner := bufio.NewScanner(strings.NewReader(offer))
+	for scanner.Scan() {
+		l := scanner.Text()
+		if strings.HasPrefix(l, "a=extmap") {
+			continue
+		}
+
+		filteredSDP += l + "\n"
+	}
+
 	return
 }
 
 // If a SessionDescription has a single media section and no SSRC
-// assume that it is meant to handle all RTP packets
+// assume that it is meant to handle all RTP packets.
 func TestUndeclaredSSRC(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -465,19 +462,17 @@ func TestUndeclaredSSRC(t *testing.T) {
 
 		assert.NoError(t, pcOffer.SetRemoteDescription(*pcAnswer.LocalDescription()))
 
-		sendVideoUntilDone(onTrackFired, t, []*TrackLocalStaticSample{vp8Writer})
+		sendVideoUntilDone(t, onTrackFired, []*TrackLocalStaticSample{vp8Writer})
 		closePairNow(t, pcOffer, pcAnswer)
 	})
 
 	t.Run("Has RID", func(t *testing.T) {
 		unhandledSimulcastError := make(chan struct{})
 
-		m := &MediaEngine{}
-		assert.NoError(t, m.RegisterDefaultCodecs())
+		mediaEngine := &MediaEngine{}
+		assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
 
-		pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(SettingEngine{
-			LoggerFactory: &undeclaredSsrcLoggerFactory{unhandledSimulcastError},
-		}), WithMediaEngine(m)).newPair(Configuration{})
+		pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(SettingEngine{LoggerFactory: &undeclaredSsrcLoggerFactory{unhandledSimulcastError}}), WithMediaEngine(mediaEngine)).newPair(Configuration{})
 		assert.NoError(t, err)
 
 		vp8Writer, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2")
@@ -506,8 +501,129 @@ func TestUndeclaredSSRC(t *testing.T) {
 
 		assert.NoError(t, pcOffer.SetRemoteDescription(*pcAnswer.LocalDescription()))
 
-		sendVideoUntilDone(unhandledSimulcastError, t, []*TrackLocalStaticSample{vp8Writer})
+		sendVideoUntilDone(t, unhandledSimulcastError, []*TrackLocalStaticSample{vp8Writer})
 		closePairNow(t, pcOffer, pcAnswer)
+	})
+
+	t.Run("multiple media sections, no sdp extensions", func(t *testing.T) {
+		pcOffer, pcAnswer, err := newPair()
+		assert.NoError(t, err)
+
+		vp8Writer, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+		assert.NoError(t, err)
+
+		_, err = pcOffer.CreateDataChannel("data", nil)
+		assert.NoError(t, err)
+
+		_, err = pcOffer.AddTrack(vp8Writer)
+		assert.NoError(t, err)
+
+		opusWriter, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeOpus}, "audio", "pion")
+		assert.NoError(t, err)
+
+		_, err = pcOffer.AddTrack(opusWriter)
+		assert.NoError(t, err)
+
+		onVideoTrackFired := make(chan struct{})
+		onAudioTrackFired := make(chan struct{})
+
+		gotVideo, gotAudio := false, false
+		pcAnswer.OnTrack(func(trackRemote *TrackRemote, _ *RTPReceiver) {
+			switch trackRemote.Kind() {
+			case RTPCodecTypeVideo:
+				assert.False(t, gotVideo, "already got video track")
+				assert.Equal(t, trackRemote.StreamID(), vp8Writer.StreamID())
+				assert.Equal(t, trackRemote.ID(), vp8Writer.ID())
+				gotVideo = true
+				onVideoTrackFired <- struct{}{}
+			case RTPCodecTypeAudio:
+				assert.False(t, gotAudio, "already got audio track")
+				assert.Equal(t, trackRemote.StreamID(), opusWriter.StreamID())
+				assert.Equal(t, trackRemote.ID(), opusWriter.ID())
+				gotAudio = true
+				onAudioTrackFired <- struct{}{}
+			default:
+				assert.Fail(t, "unexpected track kind", trackRemote.Kind())
+			}
+		})
+
+		offer, err := pcOffer.CreateOffer(nil)
+		assert.NoError(t, err)
+
+		offerGatheringComplete := GatheringCompletePromise(pcOffer)
+		assert.NoError(t, pcOffer.SetLocalDescription(offer))
+		<-offerGatheringComplete
+
+		offer.SDP = filterSDPExtensions(filterSsrc(pcOffer.LocalDescription().SDP))
+		assert.NoError(t, pcAnswer.SetRemoteDescription(offer))
+
+		answer, err := pcAnswer.CreateAnswer(nil)
+		assert.NoError(t, err)
+
+		answerGatheringComplete := GatheringCompletePromise(pcAnswer)
+		assert.NoError(t, pcAnswer.SetLocalDescription(answer))
+		<-answerGatheringComplete
+
+		assert.NoError(t, pcOffer.SetRemoteDescription(*pcAnswer.LocalDescription()))
+
+		wait := sync.WaitGroup{}
+		wait.Add(2)
+		go func() {
+			sendVideoUntilDone(t, onVideoTrackFired, []*TrackLocalStaticSample{vp8Writer})
+			wait.Done()
+		}()
+		go func() {
+			sendVideoUntilDone(t, onAudioTrackFired, []*TrackLocalStaticSample{opusWriter})
+			wait.Done()
+		}()
+
+		wait.Wait()
+		closePairNow(t, pcOffer, pcAnswer)
+	})
+
+	t.Run("findMediaSectionByPayloadType test", func(t *testing.T) {
+		parsed := &SessionDescription{
+			parsed: &sdp.SessionDescription{
+				MediaDescriptions: []*sdp.MediaDescription{
+					{
+						MediaName: sdp.MediaName{
+							Media:   "video",
+							Protos:  []string{"UDP", "TLS", "RTP", "SAVPF"},
+							Formats: []string{"96", "97", "98", "99", "BAD", "100", "101", "102"},
+						},
+					},
+					{
+						MediaName: sdp.MediaName{
+							Media:   "audio",
+							Protos:  []string{"UDP", "TLS", "RTP", "SAVPF"},
+							Formats: []string{"8", "9", "101"},
+						},
+					},
+					{
+						MediaName: sdp.MediaName{
+							Media:   "application",
+							Protos:  []string{"UDP", "DTLS", "SCTP"},
+							Formats: []string{"webrtc-datachannel"},
+						},
+					},
+				},
+			},
+		}
+		peer := &PeerConnection{}
+
+		video, ok := peer.findMediaSectionByPayloadType(96, parsed)
+		assert.True(t, ok)
+		assert.NotNil(t, video)
+		assert.Equal(t, "video", video.MediaName.Media)
+
+		audio, ok := peer.findMediaSectionByPayloadType(8, parsed)
+		assert.True(t, ok)
+		assert.NotNil(t, audio)
+		assert.Equal(t, "audio", audio.MediaName.Media)
+
+		missing, ok := peer.findMediaSectionByPayloadType(42, parsed)
+		assert.False(t, ok)
+		assert.Nil(t, missing)
 	})
 }
 
@@ -519,50 +635,23 @@ func TestAddTransceiverFromTrackSendOnly(t *testing.T) {
 	defer report()
 
 	pc, err := NewPeerConnection(Configuration{})
-	if err != nil {
-		t.Error(err.Error())
-	}
+	assert.NoError(t, err)
 
-	track, err := NewTrackLocalStaticSample(
-		RTPCodecCapability{MimeType: "audio/Opus"},
-		"track-id",
-		"stream-id",
-	)
-	if err != nil {
-		t.Error(err.Error())
-	}
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: "audio/Opus"}, "track-id", "stream-id")
+	assert.NoError(t, err)
 
-	transceiver, err := pc.AddTransceiverFromTrack(track, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionSendonly,
-	})
-	if err != nil {
-		t.Error(err.Error())
-	}
+	transceiver, err := pc.AddTransceiverFromTrack(track, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendonly})
+	assert.NoError(t, err)
 
-	if transceiver.Receiver() != nil {
-		t.Errorf("Transceiver shouldn't have a receiver")
-	}
-
-	if transceiver.Sender() == nil {
-		t.Errorf("Transceiver should have a sender")
-	}
-
-	if len(pc.GetTransceivers()) != 1 {
-		t.Errorf("PeerConnection should have one transceiver but has %d", len(pc.GetTransceivers()))
-	}
-
-	if len(pc.GetSenders()) != 1 {
-		t.Errorf("PeerConnection should have one sender but has %d", len(pc.GetSenders()))
-	}
+	assert.Nil(t, transceiver.Receiver(), "Transceiver shouldn't have a receiver")
+	assert.NotNil(t, transceiver.Sender(), "Transceiver should have a sender")
+	assert.Len(t, pc.GetTransceivers(), 1, "PeerConnection should have one transceiver")
+	assert.Len(t, pc.GetSenders(), 1, "PeerConnection should have one sender")
 
 	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		t.Error(err.Error())
-	}
+	assert.NoError(t, err)
 
-	if !offerMediaHasDirection(offer, RTPCodecTypeAudio, RTPTransceiverDirectionSendonly) {
-		t.Errorf("Direction on SDP is not %s", RTPTransceiverDirectionSendonly)
-	}
+	assert.Truef(t, offerMediaHasDirection(offer, RTPCodecTypeAudio, RTPTransceiverDirectionSendonly), "Direction on SDP is not %s", RTPTransceiverDirectionSendonly)
 
 	assert.NoError(t, pc.Close())
 }
@@ -575,95 +664,347 @@ func TestAddTransceiverFromTrackSendRecv(t *testing.T) {
 	defer report()
 
 	pc, err := NewPeerConnection(Configuration{})
-	if err != nil {
-		t.Error(err.Error())
-	}
+	assert.NoError(t, err)
 
-	track, err := NewTrackLocalStaticSample(
-		RTPCodecCapability{MimeType: "audio/Opus"},
-		"track-id",
-		"stream-id",
-	)
-	if err != nil {
-		t.Error(err.Error())
-	}
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: "audio/Opus"}, "track-id", "stream-id")
+	assert.NoError(t, err)
 
-	transceiver, err := pc.AddTransceiverFromTrack(track, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionSendrecv,
-	})
-	if err != nil {
-		t.Error(err.Error())
-	}
-
-	if transceiver.Receiver() == nil {
-		t.Errorf("Transceiver should have a receiver")
-	}
-
-	if transceiver.Sender() == nil {
-		t.Errorf("Transceiver should have a sender")
-	}
-
-	if len(pc.GetTransceivers()) != 1 {
-		t.Errorf("PeerConnection should have one transceiver but has %d", len(pc.GetTransceivers()))
-	}
+	transceiver, err := pc.AddTransceiverFromTrack(track, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendrecv})
+	assert.NoError(t, err)
+	assert.NotNil(t, transceiver.Receiver(), "Transceiver should have a receiver")
+	assert.NotNil(t, transceiver.Sender(), "Transceiver should have a sender")
+	assert.Len(t, pc.GetTransceivers(), 1, "PeerConnection should have one transceiver")
 
 	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		t.Error(err.Error())
-	}
+	assert.NoError(t, err)
 
-	if !offerMediaHasDirection(offer, RTPCodecTypeAudio, RTPTransceiverDirectionSendrecv) {
-		t.Errorf("Direction on SDP is not %s", RTPTransceiverDirectionSendrecv)
-	}
+	assert.Truef(t, offerMediaHasDirection(offer, RTPCodecTypeAudio, RTPTransceiverDirectionSendrecv), "Direction on SDP is not %s", RTPTransceiverDirectionSendrecv)
 	assert.NoError(t, pc.Close())
 }
 
 func TestAddTransceiverAddTrack_Reuse(t *testing.T) {
-	pc, err := NewPeerConnection(Configuration{})
-	assert.NoError(t, err)
-
-	tr, err := pc.AddTransceiverFromKind(
-		RTPCodecTypeVideo,
-		RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly},
-	)
-	assert.NoError(t, err)
-
-	assert.Equal(t, []*RTPTransceiver{tr}, pc.GetTransceivers())
-
-	addTrack := func() (TrackLocal, *RTPSender) {
-		track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "foo", "bar")
+	t.Run("reuse test", func(t *testing.T) {
+		pc, err := NewPeerConnection(Configuration{})
 		assert.NoError(t, err)
 
-		sender, err := pc.AddTrack(track)
+		tr, err := pc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 		assert.NoError(t, err)
 
-		return track, sender
+		assert.Equal(t, []*RTPTransceiver{tr}, pc.GetTransceivers())
+
+		addTrack := func() (TrackLocal, *RTPSender) {
+			track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "foo", "bar")
+			assert.NoError(t, err)
+
+			sender, err := pc.AddTrack(track)
+			assert.NoError(t, err)
+
+			return track, sender
+		}
+
+		track1, sender1 := addTrack()
+		assert.Equal(t, 1, len(pc.GetTransceivers()))
+		assert.Equal(t, sender1, tr.Sender())
+		assert.Equal(t, track1, tr.Sender().Track())
+		require.NoError(t, pc.RemoveTrack(sender1))
+
+		track2, _ := addTrack()
+		assert.Equal(t, 1, len(pc.GetTransceivers()))
+		assert.Equal(t, track2, tr.Sender().Track())
+
+		addTrack()
+		assert.Equal(t, 2, len(pc.GetTransceivers()))
+
+		assert.NoError(t, pc.Close())
+	})
+
+	t.Run("reuse remote direction test", func(t *testing.T) {
+		testCases := []struct {
+			remoteDirection         RTPTransceiverDirection
+			remoteDirectionNoSender RTPTransceiverDirection // direction should switch to this on track removal
+			isSendAllowed           bool
+		}{
+			{
+				remoteDirection:         RTPTransceiverDirectionSendrecv,
+				remoteDirectionNoSender: RTPTransceiverDirectionRecvonly,
+				isSendAllowed:           true,
+			},
+			{
+				remoteDirection:         RTPTransceiverDirectionSendonly,
+				remoteDirectionNoSender: RTPTransceiverDirectionInactive,
+				isSendAllowed:           false,
+			},
+		}
+
+		for _, testCase := range testCases {
+			t.Run(testCase.remoteDirection.String(), func(t *testing.T) {
+				pcOffer, pcAnswer, err := newPair()
+				assert.NoError(t, err)
+
+				remoteTrack, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeH264, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"}, "track-id", "track-label")
+				assert.NoError(t, err)
+
+				remoteTransceiver, err := pcOffer.AddTransceiverFromTrack(remoteTrack, RTPTransceiverInit{Direction: testCase.remoteDirection})
+				assert.NoError(t, err)
+
+				var remoteSender *RTPSender
+				for _, tr := range pcOffer.GetTransceivers() {
+					if tr == remoteTransceiver {
+						remoteSender = tr.Sender()
+
+						break
+					}
+				}
+
+				addTrack := func() (TrackLocal, *RTPSender) {
+					track, err1 := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "foo", "bar")
+					assert.NoError(t, err1)
+
+					sender, err1 := pcAnswer.AddTrack(track)
+					assert.NoError(t, err1)
+
+					return track, sender
+				}
+
+				offer, err := pcOffer.CreateOffer(nil)
+				assert.NoError(t, err)
+				assert.NoError(t, pcOffer.SetLocalDescription(offer))
+
+				assert.NoError(t, pcAnswer.SetRemoteDescription(offer))
+				// should have created local transceiver from remote description
+				localTransceivers := pcAnswer.GetTransceivers()
+				assert.Equal(t, 1, len(localTransceivers))
+				assert.Equal(t, testCase.remoteDirection, localTransceivers[0].getCurrentRemoteDirection())
+
+				localTrack, localSender := addTrack()
+				localTransceivers = pcAnswer.GetTransceivers()
+				if testCase.isSendAllowed {
+					assert.Equal(t, 1, len(localTransceivers))
+					assert.Equal(t, localSender, localTransceivers[0].Sender())
+					assert.Equal(t, localTrack, localTransceivers[0].Sender().Track())
+				} else {
+					assert.Equal(t, 2, len(localTransceivers))
+					assert.Equal(t, localSender, localTransceivers[1].Sender())
+					assert.Equal(t, localTrack, localTransceivers[1].Sender().Track())
+				}
+
+				answer, err := pcAnswer.CreateAnswer(nil)
+				assert.NoError(t, err)
+				assert.NoError(t, pcAnswer.SetLocalDescription(answer))
+				assert.NoError(t, pcOffer.SetRemoteDescription(answer))
+
+				// even if send was not allowed and answering side created a new transcever,
+				// it would not have been added to answer because there was no media section
+				// to assign it to, so the offer side should still see only one transceiver.
+				assert.Equal(t, 1, len(pcOffer.GetTransceivers()))
+
+				// remove local track and do a negotiation to clear sender from answer
+				require.NoError(t, pcAnswer.RemoveTrack(localSender))
+
+				offer, err = pcOffer.CreateOffer(nil)
+				assert.NoError(t, err)
+				assert.NoError(t, pcOffer.SetLocalDescription(offer))
+				assert.NoError(t, pcAnswer.SetRemoteDescription(offer))
+				assert.Equal(t, testCase.remoteDirection, localTransceivers[0].getCurrentRemoteDirection())
+
+				answer, err = pcAnswer.CreateAnswer(nil)
+				assert.NoError(t, err)
+				assert.NoError(t, pcAnswer.SetLocalDescription(answer))
+				assert.NoError(t, pcOffer.SetRemoteDescription(answer))
+
+				// remove remote track from offer to change current remote direction
+				require.NoError(t, pcOffer.RemoveTrack(remoteSender))
+
+				offer, err = pcOffer.CreateOffer(nil)
+				assert.NoError(t, err)
+				assert.NoError(t, pcOffer.SetLocalDescription(offer))
+				assert.NoError(t, pcAnswer.SetRemoteDescription(offer))
+				assert.Equal(t, testCase.remoteDirectionNoSender, localTransceivers[0].getCurrentRemoteDirection())
+
+				// try adding again
+				localTrack, localSender = addTrack()
+				localTransceivers = pcAnswer.GetTransceivers()
+				if testCase.isSendAllowed {
+					assert.Equal(t, 1, len(localTransceivers))
+					assert.Equal(t, localSender, localTransceivers[0].Sender())
+					assert.Equal(t, localTrack, localTransceivers[0].Sender().Track())
+				} else {
+					// the unmatched local transceiver should be re-usable
+					assert.Equal(t, 2, len(localTransceivers))
+					assert.Equal(t, localSender, localTransceivers[1].Sender())
+					assert.Equal(t, localTrack, localTransceivers[1].Sender().Track())
+				}
+
+				answer, err = pcAnswer.CreateAnswer(nil)
+				assert.NoError(t, err)
+				assert.NoError(t, pcAnswer.SetLocalDescription(answer))
+				assert.NoError(t, pcOffer.SetRemoteDescription(answer))
+
+				closePairNow(t, pcOffer, pcAnswer)
+			})
+		}
+	})
+}
+
+func TestAddTransceiverFromRemoteDescription(t *testing.T) {
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	report := test.CheckRoutines(t)
+	defer report()
+
+	// offer side
+	se := SettingEngine{}
+	se.DisableMediaEngineCopy(true)
+	mediaEngineOffer := &MediaEngine{}
+	// offer side has fewer codecs than answer side
+	for _, codec := range []RTPCodecParameters{
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=50", nil},
+			PayloadType:        51,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/vp9", 90000, 0, "", nil},
+			PayloadType:        50,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/vp8", 90000, 0, "", nil},
+			PayloadType:        52,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=52", nil},
+			PayloadType:        53,
+		},
+	} {
+		assert.NoError(t, mediaEngineOffer.RegisterCodec(codec, RTPCodecTypeVideo))
+	}
+	pcOffer, err := NewAPI(WithSettingEngine(se), WithMediaEngine(mediaEngineOffer)).NewPeerConnection(Configuration{})
+	assert.NoError(t, err)
+
+	// answer side
+	mediaEngineAnswer := &MediaEngine{}
+	// answer has more codecs than offer side and in different order
+	for _, codec := range []RTPCodecParameters{
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/vp8", 90000, 0, "", nil},
+			PayloadType:        82,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=82", nil},
+			PayloadType:        83,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/vp9", 90000, 0, "", nil},
+			PayloadType:        80,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=80", nil},
+			PayloadType:        81,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/av1", 90000, 0, "", nil},
+			PayloadType:        84,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=84", nil},
+			PayloadType:        85,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/h265", 90000, 0, "", nil},
+			PayloadType:        86,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=86", nil},
+			PayloadType:        87,
+		},
+	} {
+		assert.NoError(t, mediaEngineAnswer.RegisterCodec(codec, RTPCodecTypeVideo))
+	}
+	pcAnswer, err := NewAPI(WithMediaEngine(mediaEngineAnswer)).NewPeerConnection(Configuration{})
+	assert.NoError(t, err)
+
+	track1, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion1")
+	require.NoError(t, err)
+
+	_, err = pcOffer.AddTransceiverFromTrack(track1)
+	assert.NoError(t, err)
+
+	offer, err := pcOffer.CreateOffer(nil)
+	assert.NoError(t, err)
+	assert.NoError(t, pcOffer.SetLocalDescription(offer))
+
+	// this should create a transceiver on answer side from remote description and
+	// set codec prefereces with order of codecs in offer using the corresponding
+	// payload types from the media engine codecs
+	assert.NoError(t, pcAnswer.SetRemoteDescription(offer))
+
+	answerSideTransceivers := pcAnswer.GetTransceivers()
+	assert.Equal(t, 1, len(answerSideTransceivers))
+
+	// media engine updates negotiated codecs from remote description,
+	// so payload type will be what is in the offer
+	// all rtx are placed later and could be in any order
+	checkPreferredCodecs := func(
+		actualPreferredCodecs []RTPCodecParameters,
+		expectedPreferredCodecsPrimary []RTPCodecParameters,
+		expectedPreferredCodecsRTX []RTPCodecParameters,
+	) {
+		assert.Equal(t, len(expectedPreferredCodecsPrimary)+len(expectedPreferredCodecsRTX), len(actualPreferredCodecs))
+
+		for i, expectedPreferredCodec := range expectedPreferredCodecsPrimary {
+			expectedFmtp := fmtp.Parse(expectedPreferredCodec.RTPCodecCapability.MimeType, expectedPreferredCodec.RTPCodecCapability.ClockRate, expectedPreferredCodec.RTPCodecCapability.Channels, expectedPreferredCodec.RTPCodecCapability.SDPFmtpLine)
+			actualFmtp := fmtp.Parse(actualPreferredCodecs[i].RTPCodecCapability.MimeType, actualPreferredCodecs[i].RTPCodecCapability.ClockRate, actualPreferredCodecs[i].RTPCodecCapability.Channels, actualPreferredCodecs[i].RTPCodecCapability.SDPFmtpLine)
+			assert.True(t, expectedFmtp.Match(actualFmtp))
+		}
+
+		for _, expectedPreferredCodec := range expectedPreferredCodecsRTX {
+			expectedFmtp := fmtp.Parse(expectedPreferredCodec.RTPCodecCapability.MimeType, expectedPreferredCodec.RTPCodecCapability.ClockRate, expectedPreferredCodec.RTPCodecCapability.Channels, expectedPreferredCodec.RTPCodecCapability.SDPFmtpLine)
+
+			found := false
+			for j := len(expectedPreferredCodecsPrimary); j < len(actualPreferredCodecs); j++ {
+				actualFmtp := fmtp.Parse(actualPreferredCodecs[j].RTPCodecCapability.MimeType, actualPreferredCodecs[j].RTPCodecCapability.ClockRate, actualPreferredCodecs[j].RTPCodecCapability.Channels, actualPreferredCodecs[j].RTPCodecCapability.SDPFmtpLine)
+				if expectedFmtp.Match(actualFmtp) {
+					found = true
+
+					break
+				}
+			}
+			assert.True(t, found)
+		}
 	}
 
-	track1, sender1 := addTrack()
-	assert.Equal(t, 1, len(pc.GetTransceivers()))
-	assert.Equal(t, sender1, tr.Sender())
-	assert.Equal(t, track1, tr.Sender().Track())
-	require.NoError(t, pc.RemoveTrack(sender1))
+	preferredCodecsPrimary := []RTPCodecParameters{
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/vp9", 90000, 0, "", nil},
+			PayloadType:        50,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/vp8", 90000, 0, "", nil},
+			PayloadType:        52,
+		},
+	}
+	preferredCodecsRTX := []RTPCodecParameters{
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=50", nil},
+			PayloadType:        51,
+		},
+		{
+			RTPCodecCapability: RTPCodecCapability{"video/rtx", 90000, 0, "apt=52", nil},
+			PayloadType:        53,
+		},
+	}
 
-	track2, _ := addTrack()
-	assert.Equal(t, 1, len(pc.GetTransceivers()))
-	assert.Equal(t, track2, tr.Sender().Track())
+	checkPreferredCodecs(answerSideTransceivers[0].getCodecs(), preferredCodecsPrimary, preferredCodecsRTX)
 
-	addTrack()
-	assert.Equal(t, 2, len(pc.GetTransceivers()))
-
-	assert.NoError(t, pc.Close())
+	assert.NoError(t, pcOffer.Close())
+	assert.NoError(t, pcAnswer.Close())
 }
 
 func TestAddTransceiverAddTrack_NewRTPSender_Error(t *testing.T) {
 	pc, err := NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
-	_, err = pc.AddTransceiverFromKind(
-		RTPCodecTypeVideo,
-		RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly},
-	)
+	_, err = pc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 	assert.NoError(t, err)
 
 	dtlsTransport := pc.dtlsTransport
@@ -685,10 +1026,7 @@ func TestRtpSenderReceiver_ReadClose_Error(t *testing.T) {
 	pc, err := NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
-	tr, err := pc.AddTransceiverFromKind(
-		RTPCodecTypeVideo,
-		RTPTransceiverInit{Direction: RTPTransceiverDirectionSendrecv},
-	)
+	tr, err := pc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionSendrecv})
 	assert.NoError(t, err)
 
 	sender, receiver := tr.Sender(), tr.Receiver()
@@ -712,33 +1050,18 @@ func TestAddTransceiverFromKind(t *testing.T) {
 	defer report()
 
 	pc, err := NewPeerConnection(Configuration{})
-	if err != nil {
-		t.Error(err.Error())
-	}
+	assert.NoError(t, err)
 
-	transceiver, err := pc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionRecvonly,
-	})
-	if err != nil {
-		t.Error(err.Error())
-	}
+	transceiver, err := pc.AddTransceiverFromKind(RTPCodecTypeVideo, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
+	assert.NoError(t, err)
 
-	if transceiver.Receiver() == nil {
-		t.Errorf("Transceiver should have a receiver")
-	}
-
-	if transceiver.Sender() != nil {
-		t.Errorf("Transceiver shouldn't have a sender")
-	}
+	assert.NotNil(t, transceiver.Receiver(), "Transceiver should have a receiver")
+	assert.Nil(t, transceiver.Sender(), "Transceiver shouldn't have a sender")
 
 	offer, err := pc.CreateOffer(nil)
-	if err != nil {
-		t.Error(err.Error())
-	}
+	assert.NoError(t, err)
 
-	if !offerMediaHasDirection(offer, RTPCodecTypeVideo, RTPTransceiverDirectionRecvonly) {
-		t.Errorf("Direction on SDP is not %s", RTPTransceiverDirectionRecvonly)
-	}
+	assert.Truef(t, offerMediaHasDirection(offer, RTPCodecTypeVideo, RTPTransceiverDirectionRecvonly), "Direction on SDP is not %s", RTPTransceiverDirectionRecvonly)
 	assert.NoError(t, pc.Close())
 }
 
@@ -750,33 +1073,23 @@ func TestAddTransceiverFromTrackFailsRecvOnly(t *testing.T) {
 	defer report()
 
 	pc, err := NewPeerConnection(Configuration{})
-	if err != nil {
-		t.Error(err.Error())
-	}
+	assert.NoError(t, err)
 
-	track, err := NewTrackLocalStaticSample(
-		RTPCodecCapability{MimeType: MimeTypeH264, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"},
-		"track-id",
-		"track-label",
-	)
-	if err != nil {
-		t.Error(err.Error())
-	}
+	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeH264, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"}, "track-id", "track-label")
+	assert.NoError(t, err)
 
-	transceiver, err := pc.AddTransceiverFromTrack(track, RTPTransceiverInit{
-		Direction: RTPTransceiverDirectionRecvonly,
-	})
+	transceiver, err := pc.AddTransceiverFromTrack(track, RTPTransceiverInit{Direction: RTPTransceiverDirectionRecvonly})
 
-	if transceiver != nil {
-		t.Error("AddTransceiverFromTrack shouldn't succeed with Direction RTPTransceiverDirectionRecvonly")
-	}
+	assert.Nil(t, transceiver, "AddTransceiverFromTrack shouldn't succeed with Direction RTPTransceiverDirectionRecvonly")
 
 	assert.NotNil(t, err)
 	assert.NoError(t, pc.Close())
 }
 
 func TestPlanBMediaExchange(t *testing.T) {
-	runTest := func(trackCount int, t *testing.T) {
+	runTest := func(t *testing.T, trackCount int) {
+		t.Helper()
+
 		addSingleTrack := func(p *PeerConnection) *TrackLocalStaticSample {
 			track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, fmt.Sprintf("video-%d", util.RandUint32()), fmt.Sprintf("video-%d", util.RandUint32()))
 			assert.NoError(t, err)
@@ -793,36 +1106,34 @@ func TestPlanBMediaExchange(t *testing.T) {
 		pcAnswer, err := NewPeerConnection(Configuration{SDPSemantics: SDPSemanticsPlanB})
 		assert.NoError(t, err)
 
-		var onTrackWaitGroup sync.WaitGroup
-		onTrackWaitGroup.Add(trackCount)
+		trackReceived, allTracksReceived := eventCountdown(trackCount)
 		pcAnswer.OnTrack(func(*TrackRemote, *RTPReceiver) {
-			onTrackWaitGroup.Done()
+			trackReceived()
 		})
-
-		done := make(chan struct{})
-		go func() {
-			onTrackWaitGroup.Wait()
-			close(done)
-		}()
 
 		_, err = pcAnswer.AddTransceiverFromKind(RTPCodecTypeVideo)
 		assert.NoError(t, err)
 
 		outboundTracks := []*TrackLocalStaticSample{}
-		for i := 0; i < trackCount; i++ {
+		for range trackCount {
 			outboundTracks = append(outboundTracks, addSingleTrack(pcOffer))
 		}
 
 		assert.NoError(t, signalPair(pcOffer, pcAnswer))
 
 		func() {
+			deadline := time.After(10 * time.Second)
 			for {
 				select {
 				case <-time.After(20 * time.Millisecond):
 					for _, track := range outboundTracks {
 						assert.NoError(t, track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second}))
 					}
-				case <-done:
+				case <-allTracksReceived:
+					return
+				case <-deadline:
+					assert.Fail(t, "timed out waiting for all tracks to be received")
+
 					return
 				}
 			}
@@ -838,16 +1149,16 @@ func TestPlanBMediaExchange(t *testing.T) {
 	defer report()
 
 	t.Run("Single Track", func(t *testing.T) {
-		runTest(1, t)
+		runTest(t, 1)
 	})
 	t.Run("Multi Track", func(t *testing.T) {
-		runTest(2, t)
+		runTest(t, 2)
 	})
 }
 
 // TestPeerConnection_Start_Only_Negotiated_Senders tests that only
 // the current negotiated transceivers senders provided in an
-// offer/answer are started
+// offer/answer are started.
 func TestPeerConnection_Start_Only_Negotiated_Senders(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -903,15 +1214,17 @@ func TestPeerConnection_Start_Only_Negotiated_Senders(t *testing.T) {
 
 // TestPeerConnection_Start_Right_Receiver tests that the right
 // receiver (the receiver which transceiver has the same media section as the track)
-// is started for the specified track
+// is started for the specified track.
 func TestPeerConnection_Start_Right_Receiver(t *testing.T) {
 	isTransceiverReceiverStarted := func(pc *PeerConnection, mid string) (bool, error) {
 		for _, transceiver := range pc.GetTransceivers() {
 			if transceiver.Mid() != mid {
 				continue
 			}
+
 			return transceiver.Receiver() != nil && transceiver.Receiver().haveReceived(), nil
 		}
+
 		return false, fmt.Errorf("%w: %q", errNoTransceiverwithMid, mid)
 	}
 
@@ -980,6 +1293,7 @@ func TestPeerConnection_Start_Right_Receiver(t *testing.T) {
 	closePairNow(t, pcOffer, pcAnswer)
 }
 
+//nolint:cyclop
 func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30) //nolint
 	defer lim.Stop()
@@ -1018,10 +1332,7 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 
 					track.mu.Lock()
 					if len(track.bindings) == 1 {
-						_, err = track.bindings[0].writeStream.WriteRTP(&rtp.Header{
-							Version: 2,
-							SSRC:    util.RandUint32(),
-						}, []byte{0, 1, 2, 3, 4, 5})
+						_, err = track.bindings[0].writeStream.WriteRTP(&rtp.Header{Version: 2, SSRC: util.RandUint32()}, []byte{0, 1, 2, 3, 4, 5})
 						assert.NoError(t, err)
 					}
 					track.mu.Unlock()
@@ -1032,9 +1343,112 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 		assert.NoError(t, signalPair(offerer, answerer))
 
 		peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, offerer, answerer)
-		peerConnectionConnected.Wait()
+		<-peerConnectionConnected
 
 		<-seenFiveStreams.Done()
+
+		closePairNow(t, offerer, answerer)
+		close(testFinished)
+	})
+
+	// Assert that we can send just one packet with Simulcast IDs (using extensions) and they will be properly received
+	t.Run("ExtractIDs", func(t *testing.T) {
+		offerer, answerer, err := newPair()
+		assert.NoError(t, err)
+
+		rids := []string{"layer_1", "layer_2", "layer_3"}
+		ridSelected := rids[0]
+
+		onTrackCalled := &atomic.Bool{}
+		answerer.OnTrack(func(remote *TrackRemote, receiver *RTPReceiver) {
+			assert.Equal(t, remote.rid, ridSelected)
+			onTrackCalled.Store(true)
+		})
+
+		vp8WriterA, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion1", WithRTPStreamID(rids[0]))
+		assert.NoError(t, err)
+
+		vp8WriterB, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion1", WithRTPStreamID(rids[1]))
+		assert.NoError(t, err)
+
+		vp8WriterC, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion1", WithRTPStreamID(rids[2]))
+		assert.NoError(t, err)
+
+		sender, err := offerer.AddTrack(vp8WriterA)
+		assert.NoError(t, err)
+		assert.NotNil(t, sender)
+
+		assert.NoError(t, sender.AddEncoding(vp8WriterB))
+		assert.NoError(t, sender.AddEncoding(vp8WriterC))
+
+		assert.NoError(t, signalPair(offerer, answerer))
+
+		peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, offerer, answerer)
+		<-peerConnectionConnected
+
+		parameters := sender.GetParameters()
+
+		var midID, ridID uint8
+		for _, extension := range parameters.HeaderExtensions {
+			switch extension.URI {
+			case sdp.SDESMidURI:
+				midID = uint8(extension.ID) //nolint:gosec // G115
+			case sdp.SDESRTPStreamIDURI:
+				ridID = uint8(extension.ID) //nolint:gosec // G115
+			}
+		}
+		assert.NotZero(t, midID)
+		assert.NotZero(t, ridID)
+
+		ticker := time.NewTicker(time.Millisecond * 20)
+		defer ticker.Stop()
+		testFinished := make(chan struct{})
+		seenOneStream, seenOneStreamCancel := context.WithCancel(context.Background())
+
+		go func() {
+			sentOnePacket := false
+
+			senderTrack := vp8WriterA
+
+			for {
+				select {
+				case <-testFinished:
+					return
+				case <-ticker.C:
+					answerer.dtlsTransport.lock.Lock()
+					if len(answerer.dtlsTransport.simulcastStreams) >= 1 {
+						seenOneStreamCancel()
+					}
+					answerer.dtlsTransport.lock.Unlock()
+
+					senderTrack.mu.Lock()
+
+					// We send just one packet with the RID, that's the point of this test
+					if !sentOnePacket && len(senderTrack.bindings) > 0 {
+						sentOnePacket = true
+
+						header := &rtp.Header{
+							Version:     2,
+							PayloadType: uint8(senderTrack.bindings[0].payloadType),
+							SSRC:        util.RandUint32(),
+						}
+						header.Extension = true
+						header.ExtensionProfile = 0x1000
+						assert.NoError(t, header.SetExtension(midID, []byte("0")))
+						assert.NoError(t, header.SetExtension(ridID, []byte(ridSelected)))
+
+						_, err = senderTrack.bindings[0].writeStream.WriteRTP(header, []byte{0, 1, 2, 3, 4, 5})
+						assert.NoError(t, err)
+					}
+
+					senderTrack.mu.Unlock()
+				}
+			}
+		}()
+
+		<-seenOneStream.Done()
+
+		assert.Eventually(t, onTrackCalled.Load, time.Second, 10*time.Millisecond)
 
 		closePairNow(t, offerer, answerer)
 		close(testFinished)
@@ -1044,13 +1458,11 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 	t.Run("Break NonSimulcast", func(t *testing.T) {
 		unhandledSimulcastError := make(chan struct{})
 
-		m := &MediaEngine{}
-		assert.NoError(t, m.RegisterDefaultCodecs())
-		assert.NoError(t, ConfigureSimulcastExtensionHeaders(m))
+		mediaEngine := &MediaEngine{}
+		assert.NoError(t, mediaEngine.RegisterDefaultCodecs())
+		assert.NoError(t, ConfigureSimulcastExtensionHeaders(mediaEngine))
 
-		pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(SettingEngine{
-			LoggerFactory: &undeclaredSsrcLoggerFactory{unhandledSimulcastError},
-		}), WithMediaEngine(m)).newPair(Configuration{})
+		pcOffer, pcAnswer, err := NewAPI(WithSettingEngine(SettingEngine{LoggerFactory: &undeclaredSsrcLoggerFactory{unhandledSimulcastError}}), WithMediaEngine(mediaEngine)).newPair(Configuration{})
 		assert.NoError(t, err)
 
 		firstTrack, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "firstTrack", "firstTrack")
@@ -1074,6 +1486,7 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 					shouldDiscard = !shouldDiscard
 				} else if strings.HasPrefix(scanner.Text(), "a=group:BUNDLE") {
 					filtered += "a=group:BUNDLE 1 2\r\n"
+
 					continue
 				}
 
@@ -1081,22 +1494,17 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 					filtered += scanner.Text() + "\r\n"
 				}
 			}
+
 			return
 		}))
 
 		peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
-		peerConnectionConnected.Wait()
+		<-peerConnectionConnected
 
 		sequenceNumber := uint16(0)
 		sendRTPPacket := func() {
 			sequenceNumber++
-			assert.NoError(t, firstTrack.WriteRTP(&rtp.Packet{
-				Header: rtp.Header{
-					Version:        2,
-					SequenceNumber: sequenceNumber,
-				},
-				Payload: []byte{0x00},
-			}))
+			assert.NoError(t, firstTrack.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: sequenceNumber}, Payload: []byte{0x00}}))
 			time.Sleep(20 * time.Millisecond)
 		}
 
@@ -1142,6 +1550,7 @@ func TestPeerConnection_Simulcast_Probe(t *testing.T) {
 
 // Assert that CreateOffer returns an error for a RTPSender with no codecs
 // pion/webrtc#1702
+// .
 func TestPeerConnection_CreateOffer_NoCodecs(t *testing.T) {
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
@@ -1149,9 +1558,9 @@ func TestPeerConnection_CreateOffer_NoCodecs(t *testing.T) {
 	report := test.CheckRoutines(t)
 	defer report()
 
-	m := &MediaEngine{}
+	mediaEngine := &MediaEngine{}
 
-	pc, err := NewAPI(WithMediaEngine(m)).NewPeerConnection(Configuration{})
+	pc, err := NewAPI(WithMediaEngine(mediaEngine)).NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
 
 	track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
@@ -1166,7 +1575,7 @@ func TestPeerConnection_CreateOffer_NoCodecs(t *testing.T) {
 	assert.NoError(t, pc.Close())
 }
 
-// Assert that AddTrack is thread-safe
+// Assert that AddTrack is thread-safe.
 func TestPeerConnection_RaceReplaceTrack(t *testing.T) {
 	pc, err := NewPeerConnection(Configuration{})
 	assert.NoError(t, err)
@@ -1176,10 +1585,11 @@ func TestPeerConnection_RaceReplaceTrack(t *testing.T) {
 		assert.NoError(t, err)
 		_, err = pc.AddTrack(track)
 		assert.NoError(t, err)
+
 		return track
 	}
 
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		addTrack()
 	}
 	for _, tr := range pc.GetTransceivers() {
@@ -1189,7 +1599,7 @@ func TestPeerConnection_RaceReplaceTrack(t *testing.T) {
 	var wg sync.WaitGroup
 	tracks := make([]*TrackLocalStaticSample, 10)
 	wg.Add(10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		go func(j int) {
 			tracks[j] = addTrack()
 			wg.Done()
@@ -1203,18 +1613,17 @@ func TestPeerConnection_RaceReplaceTrack(t *testing.T) {
 		for _, t := range pc.GetTransceivers() {
 			if t.Sender() != nil && t.Sender().Track() == track {
 				have = true
+
 				break
 			}
 		}
-		if !have {
-			t.Errorf("track was added but not found on senders")
-		}
+		assert.True(t, have, "track was added but not found on senders")
 	}
 
 	assert.NoError(t, pc.Close())
 }
 
-func TestPeerConnection_Simulcast(t *testing.T) {
+func TestPeerConnection_Simulcast(t *testing.T) { //nolint:cyclop
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
 
@@ -1247,6 +1656,8 @@ func TestPeerConnection_Simulcast(t *testing.T) {
 		ridMap := map[string]int{}
 
 		assertRidCorrect := func(t *testing.T) {
+			t.Helper()
+
 			ridMapLock.Lock()
 			defer ridMapLock.Unlock()
 
@@ -1261,6 +1672,7 @@ func TestPeerConnection_Simulcast(t *testing.T) {
 			defer ridMapLock.Unlock()
 
 			ridCount := len(ridMap)
+
 			return ridCount == 3
 		}
 
@@ -1279,9 +1691,9 @@ func TestPeerConnection_Simulcast(t *testing.T) {
 		for _, extension := range parameters.HeaderExtensions {
 			switch extension.URI {
 			case sdp.SDESMidURI:
-				midID = uint8(extension.ID)
+				midID = uint8(extension.ID) //nolint:gosec // G115
 			case sdp.SDESRTPStreamIDURI:
-				ridID = uint8(extension.ID)
+				ridID = uint8(extension.ID) //nolint:gosec // G115
 			}
 		}
 		assert.NotZero(t, midID)
@@ -1364,9 +1776,9 @@ func TestPeerConnection_Simulcast(t *testing.T) {
 		for _, extension := range sender.GetParameters().HeaderExtensions {
 			switch extension.URI {
 			case sdp.SDESMidURI:
-				midID = uint8(extension.ID)
+				midID = uint8(extension.ID) //nolint:gosec // G115
 			case sdp.SDESRTPStreamIDURI:
-				ridID = uint8(extension.ID)
+				ridID = uint8(extension.ID) //nolint:gosec // G115
 			}
 		}
 		assert.NotZero(t, midID)
@@ -1423,7 +1835,180 @@ func (s *simulcastTestTrackLocal) WriteRTP(pkt *rtp.Packet) error {
 	return util.FlattenErrs(writeErrs)
 }
 
-func TestPeerConnection_Simulcast_RTX(t *testing.T) {
+func TestPeerConnection_RIDRepairReaderStartsForPrimaryWrapper(t *testing.T) { //nolint:cyclop
+	for _, primaryFirst := range []bool{true, false} {
+		name := "RTX first"
+		if primaryFirst {
+			name = "primary first"
+		}
+		t.Run(name, func(t *testing.T) {
+			lim := test.TimeOut(time.Second * 30)
+			defer lim.Stop()
+
+			report := test.CheckRoutines(t)
+			defer report()
+
+			mediaEngine := &MediaEngine{}
+			require.NoError(t, mediaEngine.RegisterDefaultCodecs())
+			require.NoError(t, ConfigureSimulcastExtensionHeaders(mediaEngine))
+			ir := &interceptor.Registry{}
+			require.NoError(t, ConfigureNack(mediaEngine, ir))
+			api := NewAPI(WithMediaEngine(mediaEngine), WithInterceptorRegistry(ir))
+			pcOffer, pcAnswer, err := api.newPair(Configuration{})
+			require.NoError(t, err)
+			defer closePairNow(t, pcOffer, pcAnswer)
+
+			const rid = "a"
+			primaryTrack, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion", WithRTPStreamID(rid))
+			require.NoError(t, err)
+			secondTrack, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion", WithRTPStreamID("b"))
+			require.NoError(t, err)
+			writer := &simulcastTestTrackLocal{primaryTrack}
+			sender, err := pcOffer.AddTrack(writer)
+			require.NoError(t, err)
+			require.NoError(t, sender.AddEncoding(&simulcastTestTrackLocal{secondTrack}))
+
+			// Do not read the TrackRemote: eager startup must come only from the interceptor wrapper.
+			pcAnswer.OnTrack(func(*TrackRemote, *RTPReceiver) {})
+
+			connected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
+			require.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(raw string) string {
+				lines := strings.Split(raw, "\r\n")
+				filtered := lines[:0]
+				for _, line := range lines {
+					if strings.HasPrefix(line, "a=ssrc") || strings.HasPrefix(line, "a=rtcp-fb:97") {
+						continue
+					}
+					filtered = append(filtered, line)
+				}
+
+				return strings.Join(filtered, "\r\n")
+			}))
+			<-connected
+
+			parameters := sender.GetParameters()
+			var midID, ridID, rsidID uint8
+			for _, extension := range parameters.HeaderExtensions {
+				switch extension.URI {
+				case sdp.SDESMidURI:
+					midID = uint8(extension.ID) //nolint:gosec // G115
+				case sdp.SDESRTPStreamIDURI:
+					ridID = uint8(extension.ID) //nolint:gosec // G115
+				case sdp.SDESRepairRTPStreamIDURI:
+					rsidID = uint8(extension.ID) //nolint:gosec // G115
+				}
+			}
+			require.NotZero(t, midID)
+			require.NotZero(t, ridID)
+			require.NotZero(t, rsidID)
+			mid := sender.rtpTransceiver.Mid()
+			require.NotEmpty(t, mid)
+
+			receivers := pcAnswer.GetReceivers()
+			require.Len(t, receivers, 1)
+			receiver := receivers[0]
+			type repairState struct {
+				found, primaryBound, repairBound bool
+				startImmediately, readerStarted  bool
+				readRequested                    bool
+			}
+			snapshot := func() repairState {
+				receiver.mu.RLock()
+				defer receiver.mu.RUnlock()
+				for i := range receiver.tracks {
+					if receiver.tracks[i].track.RID() != rid {
+						continue
+					}
+
+					return repairState{
+						found:            true,
+						primaryBound:     receiver.tracks[i].streamInfo != nil,
+						repairBound:      receiver.tracks[i].repairStreamInfo != nil,
+						startImmediately: receiver.tracks[i].startRepairReaderImmediately,
+						readerStarted:    receiver.tracks[i].repairReaderStarted,
+						readRequested:    receiver.tracks[i].track.repairReadRequested.Load(),
+					}
+				}
+
+				return repairState{}
+			}
+
+			var sequenceNumber uint16
+			send := func(repair bool) error {
+				sequenceNumber++
+				header := rtp.Header{
+					Version:        2,
+					SequenceNumber: sequenceNumber,
+					PayloadType:    96,
+					SSRC:           1111,
+				}
+				payload := []byte{0xAA}
+				if repair {
+					header.PayloadType = 97
+					header.SSRC = 2222
+					payload = []byte{0, 1, 0xAA}
+				}
+				if err := header.SetExtension(midID, []byte(mid)); err != nil {
+					return err
+				}
+				if repair {
+					if err := header.SetExtension(rsidID, []byte(rid)); err != nil {
+						return err
+					}
+				} else if err := header.SetExtension(ridID, []byte(rid)); err != nil {
+					return err
+				}
+
+				return writer.WriteRTP(&rtp.Packet{Header: header, Payload: payload})
+			}
+			sendUntil := func(repair bool, ready func(repairState) bool) {
+				t.Helper()
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					state := snapshot()
+					if ready(state) {
+						return
+					}
+					if time.Now().After(deadline) {
+						require.FailNow(t, "timed out waiting for RID/RSID binding", "%+v", state)
+					}
+					require.NoError(t, send(repair))
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+
+			firstIsRepair := !primaryFirst
+			sendUntil(firstIsRepair, func(state repairState) bool {
+				if primaryFirst {
+					return state.primaryBound
+				}
+
+				return state.repairBound
+			})
+			firstState := snapshot()
+			require.True(t, firstState.found)
+			assert.False(t, firstState.readerStarted)
+			assert.False(t, firstState.readRequested)
+			if primaryFirst {
+				assert.True(t, firstState.startImmediately)
+				assert.False(t, firstState.repairBound)
+			} else {
+				assert.False(t, firstState.startImmediately)
+				assert.False(t, firstState.primaryBound)
+			}
+
+			sendUntil(primaryFirst, func(state repairState) bool {
+				return state.primaryBound && state.repairBound && state.readerStarted
+			})
+			finalState := snapshot()
+			assert.True(t, finalState.startImmediately)
+			assert.True(t, finalState.readerStarted)
+			assert.False(t, finalState.readRequested)
+		})
+	}
+}
+
+func TestPeerConnection_Simulcast_RTX(t *testing.T) { //nolint:cyclop
 	lim := test.TimeOut(time.Second * 30)
 	defer lim.Stop()
 
@@ -1452,6 +2037,8 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 	ridMap := map[string]int{}
 
 	assertRidCorrect := func(t *testing.T) {
+		t.Helper()
+
 		ridMapLock.Lock()
 		defer ridMapLock.Unlock()
 
@@ -1466,6 +2053,7 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 		defer ridMapLock.Unlock()
 
 		ridCount := len(ridMap)
+
 		return ridCount == 2
 	}
 
@@ -1501,24 +2089,24 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 	for _, extension := range parameters.HeaderExtensions {
 		switch extension.URI {
 		case sdp.SDESMidURI:
-			midID = uint8(extension.ID)
+			midID = uint8(extension.ID) //nolint:gosec // G115
 		case sdp.SDESRTPStreamIDURI:
-			ridID = uint8(extension.ID)
+			ridID = uint8(extension.ID) //nolint:gosec // G115
 		case sdp.SDESRepairRTPStreamIDURI:
-			rsid = uint8(extension.ID)
+			rsid = uint8(extension.ID) //nolint:gosec // G115
 		}
 	}
 	assert.NotZero(t, midID)
 	assert.NotZero(t, ridID)
 	assert.NotZero(t, rsid)
 
-	err = signalPairWithModification(pcOffer, pcAnswer, func(sdp string) string {
+	assert.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sdp string) string {
 		// Original chrome sdp contains no ssrc info https://pastebin.com/raw/JTjX6zg6
 		re := regexp.MustCompile("(?m)[\r\n]+^.*a=ssrc.*$")
 		res := re.ReplaceAllString(sdp, "")
+
 		return res
-	})
-	assert.NoError(t, err)
+	}))
 
 	// padding only packets should not affect simulcast probe
 	var sequenceNumber uint16
@@ -1532,7 +2120,7 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 					SequenceNumber: sequenceNumber,
 					PayloadType:    96,
 					Padding:        true,
-					SSRC:           uint32(i + 1),
+					SSRC:           uint32(i + 1), //nolint:gosec // G115
 				},
 				Payload: []byte{0x00, 0x02},
 			}
@@ -1551,7 +2139,7 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 					Version:        2,
 					SequenceNumber: sequenceNumber,
 					PayloadType:    96,
-					SSRC:           uint32(i + 1),
+					SSRC:           uint32(i + 1), //nolint:gosec // G115
 				},
 				Payload: []byte{0x00},
 			}
@@ -1564,7 +2152,7 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 
 	assertRidCorrect(t)
 
-	for i := 0; i < simulcastProbeCount+10; i++ {
+	for range simulcastProbeCount + 10 {
 		sequenceNumber++
 		time.Sleep(10 * time.Millisecond)
 
@@ -1574,7 +2162,7 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 					Version:        2,
 					SequenceNumber: sequenceNumber,
 					PayloadType:    97,
-					SSRC:           uint32(100 + j),
+					SSRC:           uint32(100 + j), //nolint:gosec // G115
 				},
 				Payload: []byte{0x00, 0x00, 0x00, 0x00, 0x00},
 			}
@@ -1595,7 +2183,7 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 					Version:        2,
 					SequenceNumber: sequenceNumber,
 					PayloadType:    96,
-					SSRC:           uint32(i + 1),
+					SSRC:           uint32(i + 1), //nolint:gosec // G115
 				},
 				Payload: []byte{0x00},
 			}
@@ -1611,6 +2199,161 @@ func TestPeerConnection_Simulcast_RTX(t *testing.T) {
 	wg.Wait()
 
 	assert.Greater(t, rtxPacketRead.Load(), int32(0), "no rtx packet read")
+}
+
+func TestPeerConnection_Simulcast_LateRIDRSIDAfterReceiverClosed(t *testing.T) { //nolint:cyclop
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	report := test.CheckRoutines(t)
+	defer report()
+
+	rids := []string{"a", "b"}
+	pcOffer, pcAnswer, err := newPair()
+	require.NoError(t, err)
+	defer closePairNow(t, pcOffer, pcAnswer)
+
+	vp8WriterAStatic, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2", WithRTPStreamID(rids[0]))
+	require.NoError(t, err)
+
+	vp8WriterBStatic, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2", WithRTPStreamID(rids[1]))
+	require.NoError(t, err)
+
+	vp8WriterA, vp8WriterB := &simulcastTestTrackLocal{vp8WriterAStatic}, &simulcastTestTrackLocal{vp8WriterBStatic}
+
+	sender, err := pcOffer.AddTrack(vp8WriterA)
+	require.NoError(t, err)
+	require.NotNil(t, sender)
+	require.NoError(t, sender.AddEncoding(vp8WriterB))
+
+	receiverStopped := make(chan struct{})
+	var stopOnce sync.Once
+	var receiverOnce sync.Once
+	var answerReceiver *RTPReceiver
+	ridMap := map[string]struct{}{}
+	var ridMu sync.Mutex
+
+	pcAnswer.OnTrack(func(trackRemote *TrackRemote, receiver *RTPReceiver) {
+		receiverOnce.Do(func() {
+			answerReceiver = receiver
+		})
+
+		ridMu.Lock()
+		ridMap[trackRemote.RID()] = struct{}{}
+		ready := len(ridMap) == len(rids)
+		ridMu.Unlock()
+
+		if ready {
+			stopOnce.Do(func() {
+				assert.NoError(t, receiver.Stop())
+				close(receiverStopped)
+			})
+		}
+	})
+
+	parameters := sender.GetParameters()
+	var midID, ridID, rsidID uint8
+	for _, extension := range parameters.HeaderExtensions {
+		switch extension.URI {
+		case sdp.SDESMidURI:
+			midID = uint8(extension.ID) //nolint:gosec // G115
+		case sdp.SDESRTPStreamIDURI:
+			ridID = uint8(extension.ID) //nolint:gosec // G115
+		case sdp.SDESRepairRTPStreamIDURI:
+			rsidID = uint8(extension.ID) //nolint:gosec // G115
+		}
+	}
+	require.NotZero(t, midID)
+	require.NotZero(t, ridID)
+	require.NotZero(t, rsidID)
+
+	require.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sdp string) string {
+		re := regexp.MustCompile("(?m)[\r\n]+^.*a=ssrc.*$")
+
+		return re.ReplaceAllString(sdp, "")
+	}))
+
+	sequenceNumber := uint16(0)
+	deadline := time.Now().Add(10 * time.Second)
+
+sendRIDs:
+	for {
+		assert.False(t, time.Now().After(deadline), "timed out waiting for receiver to stop")
+
+		for i, track := range []*simulcastTestTrackLocal{vp8WriterA, vp8WriterB} {
+			sequenceNumber++
+			pkt := &rtp.Packet{
+				Header: rtp.Header{
+					Version:        2,
+					SequenceNumber: sequenceNumber,
+					PayloadType:    96,
+					SSRC:           uint32(i + 1), //nolint:gosec // G115
+				},
+				Payload: []byte{0x00},
+			}
+			require.NoError(t, pkt.Header.SetExtension(midID, []byte("0")))
+			require.NoError(t, pkt.Header.SetExtension(ridID, []byte(track.RID())))
+			require.NoError(t, track.WriteRTP(pkt))
+		}
+
+		select {
+		case <-receiverStopped:
+			break sendRIDs
+		default:
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	assert.NotNil(t, answerReceiver, "expected receiver to be set")
+
+	assertNoRepairStreams := func() {
+		answerReceiver.mu.RLock()
+		defer answerReceiver.mu.RUnlock()
+
+		for _, track := range answerReceiver.tracks {
+			assert.Nil(t, track.repairStreamChannel, "expected repair stream channel to be nil")
+		}
+	}
+
+	assertNoRepairStreams()
+
+	for i := range 50 {
+		sequenceNumber++
+		pkt := &rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				SequenceNumber: sequenceNumber,
+				PayloadType:    96,
+				SSRC:           uint32(1000 + i), //nolint:gosec // G115
+			},
+			Payload: []byte{0x00},
+		}
+		require.NoError(t, pkt.Header.SetExtension(midID, []byte("0")))
+		require.NoError(t, pkt.Header.SetExtension(ridID, []byte(vp8WriterA.RID())))
+		require.NoError(t, vp8WriterA.WriteRTP(pkt))
+	}
+
+	for i := range 50 {
+		sequenceNumber++
+		pkt := &rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				SequenceNumber: sequenceNumber,
+				PayloadType:    97,
+				SSRC:           uint32(2000 + i), //nolint:gosec // G115
+			},
+			Payload: []byte{0x00, 0x00, 0x00, 0x00, 0x00},
+		}
+		require.NoError(t, pkt.Header.SetExtension(midID, []byte("0")))
+		require.NoError(t, pkt.Header.SetExtension(ridID, []byte(vp8WriterA.RID())))
+		require.NoError(t, pkt.Header.SetExtension(rsidID, []byte(vp8WriterA.RID())))
+		require.NoError(t, vp8WriterA.WriteRTP(pkt))
+	}
+
+	for range 10 {
+		assertNoRepairStreams()
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // Everytime we receive a new SSRC we probe it and try to determine the proper way to handle it.
@@ -1675,11 +2418,11 @@ func TestPeerConnection_Simulcast_NoDataChannel(t *testing.T) {
 		for _, extension := range parameters.HeaderExtensions {
 			switch extension.URI {
 			case sdp.SDESMidURI:
-				midID = uint8(extension.ID)
+				midID = uint8(extension.ID) //nolint:gosec // G115
 			case sdp.SDESRTPStreamIDURI:
-				ridID = uint8(extension.ID)
+				ridID = uint8(extension.ID) //nolint:gosec // G115
 			case sdp.SDESRepairRTPStreamIDURI:
-				rsidID = uint8(extension.ID)
+				rsidID = uint8(extension.ID) //nolint:gosec // G115
 			}
 		}
 		assert.NotZero(t, midID)
@@ -1707,7 +2450,7 @@ func TestPeerConnection_Simulcast_NoDataChannel(t *testing.T) {
 		connectionWg.Wait()
 
 		var seqNo uint16
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			pkt := &rtp.Packet{
 				Header: rtp.Header{
 					Version:        2,
@@ -1740,7 +2483,7 @@ func TestPeerConnection_Simulcast_NoDataChannel(t *testing.T) {
 
 // Check that PayloadType of 0 is handled correctly. At one point
 // we incorrectly assumed 0 meant an invalid stream and wouldn't update things
-// properly
+// properly.
 func TestPeerConnection_Zero_PayloadType(t *testing.T) {
 	lim := test.TimeOut(time.Second * 5)
 	defer lim.Stop()
@@ -1776,6 +2519,7 @@ func TestPeerConnection_Zero_PayloadType(t *testing.T) {
 				return
 			case <-ticker.C:
 				if routineErr := audioTrack.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second}); routineErr != nil {
+					//nolint:forbidigo // not a test failure
 					fmt.Println(routineErr)
 				}
 			}
@@ -1786,15 +2530,11 @@ func TestPeerConnection_Zero_PayloadType(t *testing.T) {
 }
 
 // Assert that NACKs work E2E with no extra configuration. If media is sent over a lossy connection
-// the user gets retransmitted RTP packets with no extra configuration
-func Test_PeerConnection_RTX_E2E(t *testing.T) {
+// the user gets retransmitted RTP packets with no extra configuration.
+func Test_PeerConnection_RTX_E2E(t *testing.T) { //nolint:cyclop
 	defer test.TimeOut(time.Second * 30).Stop()
 
 	pcOffer, pcAnswer, wan := createVNetPair(t, nil)
-
-	wan.AddChunkFilter(func(vnet.Chunk) bool {
-		return rand.Intn(5) != 4 //nolint: gosec
-	})
 
 	track, err := NewTrackLocalStaticSample(RTPCodecCapability{MimeType: MimeTypeVP8}, "track-id", "stream-id")
 	assert.NoError(t, err)
@@ -1802,11 +2542,47 @@ func Test_PeerConnection_RTX_E2E(t *testing.T) {
 	rtpSender, err := pcOffer.AddTrack(track)
 	assert.NoError(t, err)
 
+	// Signal pair first to negotiate codecs
+	assert.NoError(t, signalPair(pcOffer, pcAnswer))
+
+	// Get the negotiated payload type for the media codec
+	mediaPayloadType := uint8(rtpSender.GetParameters().Codecs[0].PayloadType)
+
+	// Use deterministic packet dropping: drop every 5th packet (20% loss)
+	// This is more realistic and provides faster, more consistent test results
+	var packetCount atomic.Uint32
+	wan.AddChunkFilter(func(c vnet.Chunk) bool {
+		// Only filter RTP packets (not RTCP, STUN, etc)
+		h := &rtp.Header{}
+		if _, err := h.Unmarshal(c.UserData()); err != nil {
+			return true // Not an RTP packet, let it through
+		}
+
+		// Drop every 5th media packet to trigger NACK/RTX
+		if h.PayloadType == mediaPayloadType {
+			count := packetCount.Add(1)
+			if count%5 == 0 {
+				return false // Drop this packet
+			}
+		}
+
+		return true
+	})
+
+	// Create context for coordinated cleanup
+	testCtx := t.Context()
+
+	// RTCP reader with proper cleanup
 	go func() {
 		rtcpBuf := make([]byte, 1500)
 		for {
-			if _, _, rtcpErr := rtpSender.Read(rtcpBuf); rtcpErr != nil {
+			select {
+			case <-testCtx.Done():
 				return
+			default:
+				if _, _, rtcpErr := rtpSender.Read(rtcpBuf); rtcpErr != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -1815,45 +2591,252 @@ func Test_PeerConnection_RTX_E2E(t *testing.T) {
 	ssrc := rtpSender.GetParameters().Encodings[0].SSRC
 
 	rtxRead, rtxReadCancel := context.WithCancel(context.Background())
+	defer rtxReadCancel() // Ensure cleanup even if RTX is never detected
+
+	// Track whether we've seen RTX
+	var rtxDetected atomic.Bool
+
+	// OnTrack with proper cleanup
 	pcAnswer.OnTrack(func(track *TrackRemote, _ *RTPReceiver) {
 		for {
-			pkt, attributes, readRTPErr := track.ReadRTP()
-			if errors.Is(readRTPErr, io.EOF) {
+			select {
+			case <-testCtx.Done():
 				return
-			} else if pkt.PayloadType == 0 {
-				continue
+			default:
 			}
 
-			assert.NotNil(t, pkt)
-			assert.Equal(t, pkt.SSRC, uint32(ssrc))
-			assert.Equal(t, pkt.PayloadType, uint8(96))
+			pkt, attributes, readRTPErr := track.ReadRTP()
+			if readRTPErr != nil {
+				return
+			}
 
+			// Validate packet - fail fast if unexpected
+			if !assert.NotNil(t, pkt) {
+				return
+			}
+			if !assert.Equal(t, uint32(ssrc), pkt.SSRC, "Unexpected SSRC") {
+				return
+			}
+			if !assert.Equal(t, mediaPayloadType, pkt.PayloadType, "Unexpected payload type") {
+				return
+			}
+
+			// Check if this is an RTX retransmission
 			rtxPayloadType := attributes.Get(AttributeRtxPayloadType)
 			rtxSequenceNumber := attributes.Get(AttributeRtxSequenceNumber)
 			rtxSSRC := attributes.Get(AttributeRtxSsrc)
 			if rtxPayloadType != nil && rtxSequenceNumber != nil && rtxSSRC != nil {
-				assert.Equal(t, rtxPayloadType, uint8(97))
-				assert.Equal(t, rtxSSRC, uint32(rtxSsrc))
+				// Validate RTX attributes
+				if !assert.Equal(t, uint8(97), rtxPayloadType, "Unexpected RTX payload type") {
+					return
+				}
+				if !assert.Equal(t, uint32(rtxSsrc), rtxSSRC, "Unexpected RTX SSRC") {
+					return
+				}
 
-				rtxReadCancel()
+				// RTX detected successfully
+				if rtxDetected.CompareAndSwap(false, true) {
+					rtxReadCancel()
+
+					return
+				}
 			}
 		}
 	})
 
-	assert.NoError(t, signalPair(pcOffer, pcAnswer))
+	// Send packets until RTX is detected or timeout
+	// With 20% loss, we should see RTX within a few seconds
+	rtxTimeout := time.NewTimer(10 * time.Second)
+	defer rtxTimeout.Stop()
 
 	func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+
 		for {
 			select {
-			case <-time.After(20 * time.Millisecond):
+			case <-ticker.C:
 				writeErr := track.WriteSample(media.Sample{Data: []byte{0x00}, Duration: time.Second})
 				assert.NoError(t, writeErr)
 			case <-rtxRead.Done():
+
+				return
+			case <-rtxTimeout.C:
+				assert.Fail(t, "RTX packet not detected within timeout - NACK/RTX mechanism may not be working")
+
 				return
 			}
 		}
 	}()
 
+	// Verify RTX was actually detected
+	assert.True(t, rtxDetected.Load(), "RTX packet should have been detected")
+
+	// Close peer connections before stopping the network
+	closePairNow(t, pcOffer, pcAnswer)
+	assert.NoError(t, wan.Stop())
+}
+
+// Assert that we don't drop any packets during the probe.
+func TestPeerConnection_Simulcast_Probe_PacketLoss(t *testing.T) { //nolint:cyclop
+	lim := test.TimeOut(time.Second * 30)
+	defer lim.Stop()
+
+	report := test.CheckRoutines(t)
+	defer report()
+
+	const rtpPktCount = 10
+	pcOffer, pcAnswer, wan := createVNetPair(t, nil)
+
+	rids := []string{"a", "b", "c"}
+	vp8WriterA, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2", WithRTPStreamID(rids[0]))
+	assert.NoError(t, err)
+
+	vp8WriterB, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2", WithRTPStreamID(rids[1]))
+	assert.NoError(t, err)
+
+	vp8WriterC, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion2", WithRTPStreamID(rids[2]))
+	assert.NoError(t, err)
+
+	sender, err := pcOffer.AddTrack(vp8WriterA)
+	assert.NoError(t, err)
+	assert.NotNil(t, sender)
+
+	assert.NoError(t, sender.AddEncoding(vp8WriterB))
+	assert.NoError(t, sender.AddEncoding(vp8WriterC))
+
+	expectedBuffer := make([]byte, outboundMTU*rtpPktCount)
+	_, err = rand.Read(expectedBuffer)
+	assert.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	pcAnswer.OnTrack(func(trackRemote *TrackRemote, _ *RTPReceiver) {
+		actualBuffer := []byte{}
+
+		for range rtpPktCount {
+			pkt, _, err := trackRemote.ReadRTP()
+			assert.NoError(t, err)
+
+			actualBuffer = append(actualBuffer, pkt.Payload...)
+		}
+
+		assert.Equal(t, actualBuffer, expectedBuffer)
+		cancel()
+	})
+
+	var midID, ridID uint8
+	for _, extension := range sender.GetParameters().HeaderExtensions {
+		switch extension.URI {
+		case sdp.SDESMidURI:
+			midID = uint8(extension.ID) //nolint:gosec // G115
+		case sdp.SDESRTPStreamIDURI:
+			ridID = uint8(extension.ID) //nolint:gosec // G115
+		}
+	}
+	assert.NotZero(t, midID)
+	assert.NotZero(t, ridID)
+
+	assert.NoError(t, signalPairWithModification(pcOffer, pcAnswer, func(sdp string) string {
+		// Original chrome sdp contains no ssrc info https://pastebin.com/raw/JTjX6zg6
+		re := regexp.MustCompile("(?m)[\r\n]+^.*a=ssrc.*$")
+		res := re.ReplaceAllString(sdp, "")
+
+		return res
+	}))
+
+	peerConnectionConnected := untilConnectionState(PeerConnectionStateConnected, pcOffer, pcAnswer)
+	<-peerConnectionConnected
+
+	for sequenceNumber := range uint16(rtpPktCount) {
+		pkt := &rtp.Packet{
+			Header: rtp.Header{
+				Version:        2,
+				PayloadType:    96,
+				SequenceNumber: sequenceNumber,
+			},
+		}
+
+		// Make sure that packets for Stream received before MID/RID don't get dropped
+		if sequenceNumber > 3 {
+			assert.NoError(t, pkt.SetExtension(midID, []byte("0")))
+			assert.NoError(t, pkt.SetExtension(ridID, []byte(vp8WriterA.RID())))
+		}
+
+		offset := int(sequenceNumber) * outboundMTU
+		pkt.Payload = expectedBuffer[offset : offset+outboundMTU]
+		assert.NoError(t, vp8WriterA.WriteRTP(pkt))
+	}
+
+	<-ctx.Done()
 	assert.NoError(t, wan.Stop())
 	closePairNow(t, pcOffer, pcAnswer)
+}
+
+// BenchmarkPeerConnection_Media_WriteRead measures a WriteRTP on a local track through the
+// interceptor chain, SRTP and the loopback network, to a Read on the remote track.
+// An empty interceptor registry is used so allocations of the default interceptors
+// don't dominate the measurement. Note that b.ReportAllocs counts allocations across
+// all goroutines, so the write and read paths (of both peers) are measured together.
+func BenchmarkPeerConnection_Media_WriteRead(b *testing.B) {
+	mediaEngine := &MediaEngine{}
+	require.NoError(b, mediaEngine.RegisterDefaultCodecs())
+
+	offerPC, answerPC, err := NewAPI(WithMediaEngine(mediaEngine), WithInterceptorRegistry(&interceptor.Registry{})).newPair(Configuration{})
+	require.NoError(b, err)
+	defer closePairNow(b, offerPC, answerPC)
+
+	track, err := NewTrackLocalStaticRTP(RTPCodecCapability{MimeType: MimeTypeVP8}, "video", "pion")
+	require.NoError(b, err)
+
+	_, err = offerPC.AddTrack(track)
+	require.NoError(b, err)
+
+	remoteTrackChan := make(chan *TrackRemote, 1)
+	answerPC.OnTrack(func(remote *TrackRemote, _ *RTPReceiver) {
+		remoteTrackChan <- remote
+	})
+
+	require.NoError(b, signalPair(offerPC, answerPC))
+
+	packet := &rtp.Packet{
+		Header:  rtp.Header{Version: 2},
+		Payload: make([]byte, 1000),
+	}
+	writePacket := func() {
+		packet.SequenceNumber++
+		packet.Timestamp += 3000
+		require.NoError(b, track.WriteRTP(packet))
+	}
+
+	// Packets are dropped until the connection is up, so write until OnTrack fires.
+	var remoteTrack *TrackRemote
+	for remoteTrack == nil {
+		writePacket()
+		select {
+		case remoteTrack = <-remoteTrackChan:
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+
+	// Drain packets queued while waiting for OnTrack.
+	readBuf := make([]byte, receiveMTU)
+	for {
+		require.NoError(b, remoteTrack.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+		if _, _, err = remoteTrack.Read(readBuf); err != nil {
+			break
+		}
+	}
+	require.NoError(b, remoteTrack.SetReadDeadline(time.Now().Add(time.Minute)))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		writePacket()
+		if _, _, err = remoteTrack.Read(readBuf); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.StopTimer()
 }
