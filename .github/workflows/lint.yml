@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+# SPDX-License-Identifier: MIT
+#
 # The status check named "test" that the aginetwork7 organization rules
 # require on main: it runs the tests, so a PR that breaks them cannot be
 # merged. The job must keep the name "test", which is what the rules match.
