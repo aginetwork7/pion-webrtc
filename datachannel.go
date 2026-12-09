@@ -801,6 +801,7 @@ type streamPrioritySetter interface {
 // with a replace of github.com/pion/sctp in the main module's go.mod.
 func SendPrioritySupported() bool {
 	_, ok := any((*sctp.Association)(nil)).(streamPrioritySetter)
+
 	return ok
 }
 
