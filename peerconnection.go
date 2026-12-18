@@ -1483,7 +1483,7 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 			// A rejected m-section stops its transceiver and gets none, see rejected_transceiver.go.
 			if isRejectedMediaSection(media) {
 				if transceiver, localTransceivers = findByMid(midValue, localTransceivers); transceiver != nil {
-					if err := transceiver.Stop(); err != nil {
+					if err = transceiver.Stop(); err != nil {
 						return err
 					}
 				}
