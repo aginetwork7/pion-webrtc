@@ -1286,6 +1286,7 @@ func (pc *PeerConnection) SetLocalDescription(desc SessionDescription) error {
 			}
 			pc.startRTP(remoteDesc, currentTransceivers)
 		})
+		pc.removeRejectedTransceivers(desc.parsed)
 	}
 
 	// Only apply the Cryptex receive mode now that the call above is guaranteed to succeed, and
@@ -1479,6 +1480,17 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 				continue
 			}
 
+			// A rejected m-section stops its transceiver and gets none, see rejected_transceiver.go.
+			if isRejectedMediaSection(media) {
+				if transceiver, localTransceivers = findByMid(midValue, localTransceivers); transceiver != nil {
+					if err := transceiver.Stop(); err != nil {
+						return err
+					}
+				}
+
+				continue
+			}
+
 			transceiver, localTransceivers = findByMid(midValue, localTransceivers)
 			if transceiver == nil {
 				transceiver, localTransceivers = satisfyTypeAndDirection(kind, direction, localTransceivers)
@@ -1580,6 +1592,7 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 				}
 				pc.startRTP(&desc, currentTransceivers)
 			})
+			pc.removeRejectedTransceivers(desc.parsed)
 		}
 
 		// Only apply the negotiated Cryptex modes now that the renegotiation is guaranteed to
@@ -1614,6 +1627,7 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 		}
 
 		pc.configureRTPReceivers(false, &desc, currentTransceivers)
+		pc.removeRejectedTransceivers(desc.parsed)
 	}
 
 	pc.ops.Enqueue(func() {
@@ -1896,6 +1910,9 @@ func setRTPTransceiverCurrentDirection(
 		var transceiver *RTPTransceiver
 		transceiver, currentTransceivers = findByMid(midValue, currentTransceivers)
 
+		if transceiver == nil && isRejectedMediaSection(media) {
+			continue // its transceiver was removed, see rejected_transceiver.go
+		}
 		if transceiver == nil {
 			return fmt.Errorf("%w: %q", errPeerConnTranscieverMidNil, midValue)
 		}
@@ -3500,6 +3517,12 @@ func (pc *PeerConnection) generateMatchedSDP(
 		}
 
 		transceiver, localTransceivers = findByMid(midValue, localTransceivers)
+		if transceiver == nil && isRejectedMediaSection(media) {
+			// its transceiver was removed, see rejected_transceiver.go
+			mediaSections = append(mediaSections, pc.newRejectedMediaSection(midValue, kind))
+
+			continue
+		}
 		if transceiver == nil {
 			return nil, fmt.Errorf("%w: %q", errPeerConnTranscieverMidNil, midValue)
 		}
