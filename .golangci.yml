@@ -95,6 +95,10 @@ linters:
           pkg: ^testing$
           msg: use testify/assert instead
       analyze-types: true
+    gomoddirectives:
+      # ET-391: the ML-DSA-87 opt-in needs the aginetwork7/pion-dtls fork until pion/dtls#1312 lands.
+      replace-allow-list:
+        - github.com/pion/dtls/v4
     gomodguard:
       blocked:
         modules:

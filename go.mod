@@ -16,7 +16,7 @@ require (
 	github.com/pion/sdp/v3 v3.0.20
 	github.com/pion/srtp/v3 v3.1.3
 	github.com/pion/stun/v5 v5.0.0-rc.3
-	github.com/pion/transport/v5 v5.1.5
+	github.com/pion/transport/v5 v5.1.6
 	github.com/pion/turn/v6 v6.0.0-rc.1
 	github.com/sclevine/agouti v3.0.0+incompatible
 	github.com/stretchr/testify v1.12.1
@@ -34,3 +34,7 @@ require (
 	golang.org/x/sys v0.41.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+// ET-391: ML-DSA-87 signatures for DTLS 1.3, opt-in via SetDTLSSignatureSchemes.
+// Tracked upstream in pion/dtls#1312; drop this once it lands there.
+replace github.com/pion/dtls/v4 => github.com/aginetwork7/pion-dtls/v4 v4.0.4-0.20261224072311-3dd56b5c8a7c

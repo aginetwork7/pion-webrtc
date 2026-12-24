@@ -584,6 +584,13 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 		sharedOpts = append(sharedOpts, dtls.WithKeyLogWriter(t.api.settingEngine.dtls.keyLogWriter))
 	}
 
+	if len(t.api.settingEngine.dtls.signatureSchemes) > 0 {
+		sharedOpts = append(
+			sharedOpts,
+			dtls.WithSignatureSchemes(t.api.settingEngine.dtls.signatureSchemes...),
+		)
+	}
+
 	if len(t.api.settingEngine.dtls.supportedProtocols) > 0 {
 		sharedOpts = append(
 			sharedOpts,
