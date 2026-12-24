@@ -7,6 +7,7 @@ package webrtc
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
@@ -85,6 +86,7 @@ type SettingEngine struct {
 		serverHelloMessageHook        func(handshake.MessageServerHello) handshake.Message
 		certificateRequestMessageHook func(handshake.Message) handshake.Message
 		supportedProtocols            []string
+		signatureSchemes              []tls.SignatureScheme
 	}
 	sctp struct {
 		maxReceiveBufferSize uint32
@@ -670,6 +672,19 @@ func (e *SettingEngine) SetDTLSCertificateRequestMessageHook(
 	hook func(handshake.Message) handshake.Message,
 ) {
 	e.dtls.certificateRequestMessageHook = hook
+}
+
+// SetDTLSSignatureSchemes sets the signature and hash schemes offered and accepted during the
+// DTLS handshake. Leave it unset to use the pion/dtls defaults. The list given here replaces
+// those defaults rather than extending them, so a peer whose certificate uses a scheme left out
+// of it can no longer be authenticated.
+//
+// Post-quantum ML-DSA-87 (signaturehash.SchemeMLDSA87, 0x0906) is off by default and is only
+// used when it is passed here; it needs DTLS 1.3 and a matching ML-DSA-87 certificate supplied
+// through Configuration.Certificates. A pion/dtls server picks its certificate by SNI rather
+// than by signature scheme, so the caller chooses one certificate per PeerConnection.
+func (e *SettingEngine) SetDTLSSignatureSchemes(signatureSchemes ...tls.SignatureScheme) {
+	e.dtls.signatureSchemes = signatureSchemes
 }
 
 // SetDTLSSupportedProtocols sets the supported application protocols (ALPN) for the DTLS handshake.
