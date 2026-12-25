@@ -16,7 +16,56 @@ on:
   pull_request:
 
 jobs:
-  lint:
-    uses: pion/.goassets/.github/workflows/lint.reusable.yml@main
-    with:
-      golangci-lint-version: v2.10.1
+  # aginetwork7 fork: pion's lint.reusable.yml also checks every commit
+  # message against pion's style, which this fork's commits and pull
+  # request titles ("[ET-307] ...") do not follow. The same steps here,
+  # without that one.
+  metadata:
+    name: Metadata
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - uses: actions/checkout@v7
+
+      - name: Checkout .goassets
+        uses: actions/checkout@v7
+        with:
+          repository: pion/.goassets
+          path: ${{ github.workspace }}/.github/.goassets
+          ref: main
+
+      - name: File names
+        run: go run .github/.goassets/scripts/lint_filename.go
+
+      - name: Logging messages should not have trailing newlines
+        run: go run .github/.goassets/scripts/lint_no_trailing_newline_in_log_messages.go
+
+      - name: Go version in go.mod
+        run: .github/.goassets/scripts/lint-go-mod-version.sh
+
+  go:
+    name: Go
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Install Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+          cache: false
+
+      - uses: actions/checkout@v7
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.10.1

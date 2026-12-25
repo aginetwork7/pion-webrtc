@@ -77,6 +77,7 @@ type SCTPTransport struct {
 	onCloseHandler func(error)
 
 	sctpAssociation            *sctp.Association
+	testPrioritySetter         streamPrioritySetter // in tests, in place of the association
 	onDataChannelHandler       func(*DataChannel)
 	onDataChannelOpenedHandler func(*DataChannel)
 
@@ -220,8 +221,9 @@ func (r *SCTPTransport) sctpClientOptions(netConn net.Conn, maxMessageSize uint3
 	return append(opts, r.optionalSCTPClientOptions()...)
 }
 
+//nolint:cyclop
 func (r *SCTPTransport) optionalSCTPClientOptions() []sctp.ClientOption {
-	opts := make([]sctp.ClientOption, 0, 8)
+	opts := make([]sctp.ClientOption, 0, 9)
 
 	if r.api.settingEngine.sctp.maxReceiveBufferSize != 0 {
 		opts = append(opts, sctp.WithMaxReceiveBufferSize(r.api.settingEngine.sctp.maxReceiveBufferSize))
@@ -229,6 +231,10 @@ func (r *SCTPTransport) optionalSCTPClientOptions() []sctp.ClientOption {
 
 	if r.api.settingEngine.sctp.enableZeroChecksum {
 		opts = append(opts, sctp.WithEnableZeroChecksum(true))
+	}
+
+	if r.api.settingEngine.sctp.disableInterleaving {
+		opts = append(opts, sctp.WithEnableInterleaving(false))
 	}
 
 	if r.api.settingEngine.detach.DataChannels && r.api.settingEngine.dataChannelBlockWrite {
@@ -596,6 +602,21 @@ func (r *SCTPTransport) association() *sctp.Association {
 	return association
 }
 
+// streamPrioritySetter is the association if it can send its streams by
+// priority, else nil.
+func (r *SCTPTransport) streamPrioritySetter() streamPrioritySetter {
+	if r != nil && r.testPrioritySetter != nil {
+		return r.testPrioritySetter
+	}
+	association := r.association()
+	if association == nil {
+		return nil
+	}
+	setter, _ := any(association).(streamPrioritySetter)
+
+	return setter
+}
+
 // BufferedAmount returns total amount (in bytes) of currently buffered user data.
 func (r *SCTPTransport) BufferedAmount() int {
 	r.lock.Lock()
@@ -611,11 +632,17 @@ func (r *SCTPTransport) BufferedAmount() int {
 // The caller should hold the lock.
 func (r *SCTPTransport) GetSctpInit() []byte {
 	if len(r.localSctpInit) == 0 {
-		var err error
-		r.localSctpInit, err = sctp.GenerateOutOfBandToken(sctp.Config{
+		opts := []sctp.ClientOption{sctp.Config{
 			MaxReceiveBufferSize: r.api.settingEngine.sctp.maxReceiveBufferSize,
 			EnableZeroChecksum:   r.api.settingEngine.sctp.enableZeroChecksum,
-		})
+		}}
+		if r.api.settingEngine.sctp.disableInterleaving {
+			// The association takes what it offers from this token, not from its own options.
+			opts = append(opts, sctp.WithEnableInterleaving(false))
+		}
+
+		var err error
+		r.localSctpInit, err = sctp.GenerateOutOfBandToken(opts...)
 		if err != nil {
 			r.log.Warnf("Failed to create sctp-init: %v", err)
 		}

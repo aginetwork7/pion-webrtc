@@ -94,6 +94,7 @@ type SettingEngine struct {
 		fastRtxWnd           uint32
 		cwndCAStep           uint32
 		enableSnap           bool
+		disableInterleaving  bool
 	}
 	sdpMediaLevelFingerprints                 bool
 	answeringDTLSRole                         DTLSRole
@@ -624,6 +625,13 @@ func (e *SettingEngine) EnableSCTPZeroChecksum(isEnabled bool) {
 // EnableSctpSnap enables the use of the SCTP SNAP connect optimization.
 func (e *SettingEngine) EnableSctpSnap(isEnabled bool) {
 	e.sctp.enableSnap = isEnabled
+}
+
+// DisableSCTPInterleaving keeps this side from offering SCTP user message interleaving (RFC 8260).
+// It is offered by default, and used only when the peer offers it too: with it disabled on either side,
+// a message goes out whole, in DATA chunks, before another data channel's message starts.
+func (e *SettingEngine) DisableSCTPInterleaving(isDisabled bool) {
+	e.sctp.disableInterleaving = isDisabled
 }
 
 // SetSCTPMaxMessageSize sets the largest message we are willing to accept.
