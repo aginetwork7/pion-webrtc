@@ -77,6 +77,7 @@ type SCTPTransport struct {
 	onCloseHandler func(error)
 
 	sctpAssociation            *sctp.Association
+	testPrioritySetter         streamPrioritySetter // in tests, in place of the association
 	onDataChannelHandler       func(*DataChannel)
 	onDataChannelOpenedHandler func(*DataChannel)
 
@@ -594,6 +595,21 @@ func (r *SCTPTransport) association() *sctp.Association {
 	r.lock.RUnlock()
 
 	return association
+}
+
+// streamPrioritySetter is the association if it can send its streams by
+// priority, else nil.
+func (r *SCTPTransport) streamPrioritySetter() streamPrioritySetter {
+	if r != nil && r.testPrioritySetter != nil {
+		return r.testPrioritySetter
+	}
+	association := r.association()
+	if association == nil {
+		return nil
+	}
+	setter, _ := any(association).(streamPrioritySetter)
+
+	return setter
 }
 
 // BufferedAmount returns total amount (in bytes) of currently buffered user data.
