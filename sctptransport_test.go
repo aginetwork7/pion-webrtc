@@ -228,6 +228,13 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			wantExtra: 1,
 		},
 		{
+			name: "DisableInterleaving",
+			configure: func(se *SettingEngine) {
+				se.sctp.disableInterleaving = true
+			},
+			wantExtra: 1,
+		},
+		{
 			name: "BlockWrite",
 			configure: func(se *SettingEngine) {
 				se.detach.DataChannels = true
@@ -275,6 +282,7 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			configure: func(se *SettingEngine) {
 				se.sctp.maxReceiveBufferSize = 1024
 				se.sctp.enableZeroChecksum = true
+				se.sctp.disableInterleaving = true
 				se.detach.DataChannels = true
 				se.dataChannelBlockWrite = true
 				se.sctp.rtoMax = time.Second
@@ -283,7 +291,7 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 				se.sctp.fastRtxWnd = 22
 				se.sctp.cwndCAStep = 33
 			},
-			wantExtra: 8,
+			wantExtra: 9,
 		},
 	}
 
@@ -296,6 +304,62 @@ func TestSCTPTransport_sctpClientOptions_IncludesOptionalOptions(t *testing.T) {
 			opts := transport.sctpClientOptions(clientConn, defaultMaxSCTPMessageSize)
 
 			assert.Len(t, opts, baseCount+tc.wantExtra)
+		})
+	}
+}
+
+func TestSCTPTransportDisableInterleaving(t *testing.T) {
+	for _, testCase := range []struct {
+		name                          string
+		snap                          bool
+		offerDisabled, answerDisabled bool
+		want                          bool
+	}{
+		{name: "default", want: true},
+		{name: "offerer", offerDisabled: true},
+		{name: "answerer", answerDisabled: true},
+		{name: "SNAP default", snap: true, want: true},
+		{name: "SNAP offerer", snap: true, offerDisabled: true},
+		{name: "SNAP answerer", snap: true, answerDisabled: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			newPeer := func(disabled bool) *PeerConnection {
+				s := SettingEngine{}
+				s.EnableSctpSnap(testCase.snap)
+				s.DisableSCTPInterleaving(disabled)
+				pc, err := NewAPI(WithSettingEngine(s)).NewPeerConnection(Configuration{})
+				require.NoError(t, err)
+
+				return pc
+			}
+			offer, answer := newPeer(testCase.offerDisabled), newPeer(testCase.answerDisabled)
+			defer closePairNow(t, offer, answer)
+
+			got := make(chan string, 1)
+			answer.OnDataChannel(func(d *DataChannel) {
+				d.OnMessage(func(m DataChannelMessage) {
+					select {
+					case got <- string(m.Data):
+					default:
+					}
+				})
+			})
+			channel, err := offer.CreateDataChannel("data", nil)
+			require.NoError(t, err)
+			channel.OnOpen(func() { assert.NoError(t, channel.SendText("hello")) })
+			require.NoError(t, signalPair(offer, answer))
+
+			select {
+			case m := <-got:
+				assert.Equal(t, "hello", m)
+			case <-time.After(20 * time.Second):
+				require.Fail(t, "no message arrived")
+			}
+			for _, pc := range []*PeerConnection{offer, answer} {
+				metadata, ok := pc.SCTP().Metadata()
+				require.True(t, ok)
+				assert.Equal(t, testCase.want, metadata.MessageInterleavingEnabled)
+			}
 		})
 	}
 }
